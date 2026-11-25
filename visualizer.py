@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Scroll a long UTF-8 ASCII-art file inside a terminal, using the mouse wheel.
+"""Scroll ASCII-art screens with optional animated video/ASCII overlay.
 
-Designed as a first prototype for cool-retro-term on KDE/Wayland.  No external
-Python packages are required.  All drawing stays inside the terminal, so its
-existing CRT effects apply to the entire display.
+Designed for cool-retro-term on KDE/Wayland. All drawing stays inside the
+terminal, so its CRT effects apply equally to static art and animated panels.
+Only the Python standard library is required; FFmpeg is used for video input.
 
 Usage:
-    python3 ascii_scroll.py screens.txt
-    python3 ascii_scroll.py --demo
+    python3 visualizer.py --demo
+    python3 visualizer.py screens.txt --demo-panel --panel-col 8 --panel-row 28
+    python3 visualizer.py screens.txt --video spectrum.mp4 \
+        --panel-col 8 --panel-row 28 --panel-width 24 --panel-height 9 --fps 10
 
 Controls:
     Mouse wheel / Up / Down / j / k  Scroll
     Page Up / Page Down             Scroll one screen
     Home / End / g / G              Beginning / end
     r                               Reload the source file
+    Space                           Pause / resume the animation
     q                               Quit
 
 The program uses the *alternate screen* and its own scroll position.  It does
@@ -24,12 +27,17 @@ cursor are restored when it exits, including after Ctrl+C.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import re
 import select
+import shutil
+import subprocess
 import sys
 import termios
+import time
 import tty
 import unicodedata
 
@@ -37,6 +45,7 @@ import unicodedata
 ESC = "\x1b"
 SGR_MOUSE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 CSI = re.compile(rb"^\x1b\[([0-9;?]*)([A-Za-z~])")
+DEFAULT_PALETTE = " .:-=+*#%@"
 
 
 def character_width(character: str) -> int:
@@ -68,6 +77,29 @@ def fit_line(line: str, max_columns: int) -> str:
     return "".join(result)
 
 
+def expand_cells(line: str, columns: int) -> list[str]:
+    """Represent a terminal row as cells so overlays use *cell* coordinates."""
+    cells: list[str] = []
+    for character in line:
+        cell_width = character_width(character)
+        if cell_width == 0:
+            if cells:
+                # Combining marks belong to the previous visible character.
+                index = len(cells) - 1
+                while index > 0 and not cells[index]:
+                    index -= 1
+                cells[index] += character
+        elif cell_width == 1:
+            cells.append(character)
+        elif cell_width == 2:
+            if len(cells) + 2 > columns:
+                break
+            cells.extend((character, ""))
+        if len(cells) >= columns:
+            break
+    return (cells + [" "] * columns)[:columns]
+
+
 def load_lines(path: Path) -> list[str]:
     # Preserve all alignment spaces; expand tabs at the normal eight-column stops.
     return [line.expandtabs(8) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -86,11 +118,84 @@ def demo_lines() -> list[str]:
     return lines
 
 
+def synthetic_frames(width: int, height: int, fps: int) -> tuple[tuple[str, ...], ...]:
+    """A small moving equalizer for testing before real video clips exist."""
+    result: list[tuple[str, ...]] = []
+    for frame_no in range(8 * fps):
+        t = frame_no / fps
+        levels = [
+            round(height * (0.08 + 0.87 * (
+                0.5 + 0.5 * math.sin(column * 0.57 + t * 4.8)
+            ) * (0.65 + 0.35 * math.sin(t * 2.3 + column * 0.11) ** 2)))
+            for column in range(width)
+        ]
+        result.append(tuple(
+            "".join("█" if height - row <= level else " " for level in levels)
+            for row in range(height)
+        ))
+    return tuple(result)
+
+
+def decode_video(
+    source: Path, width: int, height: int, fps: int, palette: str, invert: bool
+) -> tuple[tuple[str, ...], ...]:
+    """Decode video *once*, using FFmpeg, into tiny grayscale ASCII frames."""
+    if not source.is_file():
+        raise ValueError(f"Videodatei nicht gefunden: {source}")
+    if shutil.which("ffmpeg") is None:
+        raise ValueError("FFmpeg fehlt. Unter Arch: sudo pacman -S ffmpeg")
+
+    command = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source),
+        "-map", "0:v:0", "-an", "-sn", "-dn", "-vf",
+        f"fps={fps},scale={width}:{height}:flags=area,format=gray",
+        "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1",
+    ]
+    completed = subprocess.run(command, capture_output=True, check=False)
+    if completed.returncode:
+        error = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"FFmpeg konnte das Video nicht lesen: {error}")
+
+    stride = width * height
+    raw = completed.stdout
+    if not raw or len(raw) % stride:
+        raise ValueError("FFmpeg hat keine vollstaendigen Videoframes geliefert")
+
+    lookup = [palette[((255 - i) if invert else i) * (len(palette) - 1) // 255] for i in range(256)]
+    frames: list[tuple[str, ...]] = []
+    for start in range(0, len(raw), stride):
+        frame = raw[start:start + stride]
+        frames.append(tuple(
+            "".join(lookup[value] for value in frame[row * width:(row + 1) * width])
+            for row in range(height)
+        ))
+    return tuple(frames)
+
+
+@dataclass(frozen=True)
+class AnimatedPanel:
+    """Panel coordinates are zero-based and relative to the entire document."""
+
+    column: int
+    row: int
+    width: int
+    height: int
+    fps: int
+    frames: tuple[tuple[str, ...], ...]
+
+    def frame_at(self, elapsed: float) -> tuple[str, ...]:
+        return self.frames[int(max(0.0, elapsed) * self.fps) % len(self.frames)]
+
+
 class ScrollView:
-    def __init__(self, lines: list[str], maximum_columns: int, wheel_lines: int):
+    def __init__(
+        self, lines: list[str], maximum_columns: int, wheel_lines: int,
+        panels: list[AnimatedPanel] | None = None,
+    ):
         self.lines = lines
         self.maximum_columns = maximum_columns
         self.wheel_lines = wheel_lines
+        self.panels = panels or []
         self.top = 0
         self.columns = 0
         self.rows = 0
@@ -107,7 +212,7 @@ class ScrollView:
         self.top = new_top
         return True
 
-    def refresh(self, force: bool = False) -> None:
+    def refresh(self, force: bool = False, elapsed: float = 0.0) -> None:
         size = os.get_terminal_size(sys.stdout.fileno())
         columns = max(1, min(size.columns, self.maximum_columns))
         rows = max(1, size.lines)
@@ -118,12 +223,26 @@ class ScrollView:
             self.previous = []
             force = True
 
-        view = [
-            fit_line(self.lines[self.top + row], columns)
-            if self.top + row < len(self.lines)
-            else ""
-            for row in range(rows)
-        ]
+        active = [(panel, panel.frame_at(elapsed)) for panel in self.panels
+                  if panel.row < self.top + rows and panel.row + panel.height > self.top]
+        view = []
+        for screen_row in range(rows):
+            world_row = self.top + screen_row
+            line = self.lines[world_row] if world_row < len(self.lines) else ""
+            overlays = [(panel, frame[world_row - panel.row]) for panel, frame in active
+                        if panel.row <= world_row < panel.row + panel.height]
+            if not overlays:
+                view.append(fit_line(line, columns))
+                continue
+
+            cells = expand_cells(line, columns)
+            for panel, frame_line in overlays:
+                # An overlay replaces its box interior, including black pixels.
+                if panel.column < columns:
+                    start = max(0, panel.column)
+                    end = min(columns, panel.column + panel.width)
+                    cells[start:end] = list(frame_line[start - panel.column:end - panel.column])
+            view.append("".join(cells).rstrip(" "))
 
         output = [ESC + "[2J"] if force else []
         for row, line in enumerate(view):
@@ -196,6 +315,8 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int]]:
                 events.append(("end", 0))
             elif key == "r":
                 events.append(("reload", 0))
+            elif key == " ":
+                events.append(("pause", 0))
     return events
 
 
@@ -207,6 +328,12 @@ def run(view: ScrollView, source: Path | None) -> None:
     stdout_fd = sys.stdout.fileno()
     old_mode = termios.tcgetattr(stdin_fd)
     input_buffer = bytearray()
+    clock_started = time.monotonic()
+    frozen_at: float | None = None
+    frame_timeout = min(0.15, 0.5 / max((p.fps for p in view.panels), default=1))
+
+    def animation_time() -> float:
+        return frozen_at if frozen_at is not None else time.monotonic() - clock_started
 
     try:
         tty.setcbreak(stdin_fd)
@@ -215,13 +342,13 @@ def run(view: ScrollView, source: Path | None) -> None:
             ESC + "[?1049h" + ESC + "[?25l" + ESC + "[?7l"
             + ESC + "[?1006h" + ESC + "[?1000h"
         ).encode())
-        view.refresh(force=True)
+        view.refresh(force=True, elapsed=animation_time())
 
         while True:
             # Polling also detects terminal resizes without signal handlers.
-            readable, _, _ = select.select([stdin_fd], [], [], 0.15)
+            readable, _, _ = select.select([stdin_fd], [], [], frame_timeout)
             if not readable:
-                view.refresh()
+                view.refresh(elapsed=animation_time())
                 continue
             chunk = os.read(stdin_fd, 4096)
             if not chunk:
@@ -247,7 +374,13 @@ def run(view: ScrollView, source: Path | None) -> None:
                         view.top = min(view.top, view.last_top)
                     except OSError:
                         pass  # Keep the last successfully loaded version.
-            view.refresh()
+                elif command == "pause":
+                    if frozen_at is None:
+                        frozen_at = time.monotonic() - clock_started
+                    else:
+                        clock_started = time.monotonic() - frozen_at
+                        frozen_at = None
+            view.refresh(elapsed=animation_time())
     finally:
         # Always restore mouse handling and the original terminal screen.
         os.write(stdout_fd, (
@@ -263,10 +396,27 @@ def main() -> None:
     parser.add_argument("--demo", action="store_true", help="Use 600 generated test lines")
     parser.add_argument("--columns", type=int, default=120, help="Maximum canvas width (default: 120 terminal cells)")
     parser.add_argument("--wheel-lines", type=int, default=3, help="Lines per wheel step (default: 3)")
+    parser.add_argument("--video", type=Path, help="Video file for the animated ASCII panel (requires FFmpeg)")
+    parser.add_argument("--demo-panel", action="store_true", help="Animated test equalizer without a video file")
+    parser.add_argument("--panel-col", type=int, default=8, help="Panel left edge, 1-based column (default: 8)")
+    parser.add_argument("--panel-row", type=int, default=28, help="Panel top edge, 1-based document line (default: 28)")
+    parser.add_argument("--panel-width", type=int, default=24, help="Panel width in character cells (default: 24)")
+    parser.add_argument("--panel-height", type=int, default=9, help="Panel height in character rows (default: 9)")
+    parser.add_argument("--fps", type=int, default=10, help="ASCII animation frame rate (default: 10)")
+    parser.add_argument("--palette", default=DEFAULT_PALETTE, help="Dark-to-light ASCII character palette")
+    parser.add_argument("--invert-video", action="store_true", help="Invert video brightness before ASCII conversion")
     args = parser.parse_args()
 
     if args.columns < 1 or args.wheel_lines < 1:
         parser.error("--columns and --wheel-lines must be positive")
+    if args.panel_col < 1 or args.panel_row < 1 or args.panel_width < 1 or args.panel_height < 1 or args.fps < 1:
+        parser.error("Panel positions, dimensions and --fps must be positive")
+    if args.panel_col + args.panel_width - 1 > args.columns:
+        parser.error("The panel extends beyond the configured number of columns")
+    if len(args.palette) < 2 or any(character_width(ch) != 1 for ch in args.palette):
+        parser.error("--palette needs at least two one-cell characters")
+    if args.video is not None and args.demo_panel:
+        parser.error("Use either --video or --demo-panel, not both")
     if not args.demo and args.file is None:
         parser.error("Pass a text file or use --demo")
 
@@ -274,6 +424,20 @@ def main() -> None:
         lines = demo_lines() if args.demo else load_lines(args.file)
     except (OSError, UnicodeError) as error:
         parser.error(str(error))
+
+    panels = []
+    if args.demo and args.video is None:
+        args.demo_panel = True
+    if args.demo_panel or args.video is not None:
+        try:
+            frames = (synthetic_frames(args.panel_width, args.panel_height, args.fps)
+                      if args.demo_panel else decode_video(args.video, args.panel_width,
+                                                           args.panel_height, args.fps,
+                                                           args.palette, args.invert_video))
+        except ValueError as error:
+            parser.error(str(error))
+        panels.append(AnimatedPanel(args.panel_col - 1, args.panel_row - 1,
+                                    args.panel_width, args.panel_height, args.fps, frames))
 
     widest = max(map(display_width, lines), default=0)
     terminal_width = os.get_terminal_size(sys.stdout.fileno()).columns if sys.stdout.isatty() else 0
@@ -284,7 +448,7 @@ def main() -> None:
             file=sys.stderr,
         )
     try:
-        run(ScrollView(lines, args.columns, args.wheel_lines), None if args.demo else args.file)
+        run(ScrollView(lines, args.columns, args.wheel_lines, panels), None if args.demo else args.file)
     except KeyboardInterrupt:
         pass
 
