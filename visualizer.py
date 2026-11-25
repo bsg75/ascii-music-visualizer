@@ -10,6 +10,7 @@ Usage:
     python3 visualizer.py screens.txt --demo-panel --panel-col 8 --panel-row 28
     python3 visualizer.py screens.txt --video spectrum.mp4 \
         --panel-col 8 --panel-row 28 --panel-width 24 --panel-height 9 --fps 10
+    python3 visualizer.py screens.txt --video spectrum.mp4 --video-style blocks
 
 Controls:
     Mouse wheel / Up / Down / j / k  Scroll
@@ -46,6 +47,7 @@ ESC = "\x1b"
 SGR_MOUSE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 CSI = re.compile(rb"^\x1b\[([0-9;?]*)([A-Za-z~])")
 DEFAULT_PALETTE = " .:-=+*#%@"
+BLOCK_PALETTE = " ░▒▓█"
 
 
 def character_width(character: str) -> int:
@@ -136,19 +138,39 @@ def synthetic_frames(width: int, height: int, fps: int) -> tuple[tuple[str, ...]
     return tuple(result)
 
 
+def block_character(upper: int, lower: int, palette: str, edge_threshold: int) -> str:
+    """Map two vertically stacked pixels to one shaded or half-block glyph.
+
+    Similar upper/lower intensities become ░▒▓█ shades. Strong vertical
+    differences become ▀ or ▄, preserving horizontal edges at half-row
+    resolution. The terminal still receives exactly one glyph per cell.
+    """
+    difference = upper - lower
+    if abs(difference) >= edge_threshold and max(upper, lower) >= edge_threshold:
+        return "▀" if difference > 0 else "▄"
+    brightness = (upper + lower) // 2
+    return palette[brightness * (len(palette) - 1) // 255]
+
+
 def decode_video(
-    source: Path, width: int, height: int, fps: int, palette: str, invert: bool
+    source: Path, width: int, height: int, fps: int, palette: str, invert: bool,
+    style: str = "ascii", edge_threshold: int = 70,
 ) -> tuple[tuple[str, ...], ...]:
-    """Decode video *once*, using FFmpeg, into tiny grayscale ASCII frames."""
+    """Decode video once into ASCII or shaded/half-block terminal frames."""
     if not source.is_file():
         raise ValueError(f"Videodatei nicht gefunden: {source}")
     if shutil.which("ffmpeg") is None:
         raise ValueError("FFmpeg fehlt. Unter Arch: sudo pacman -S ffmpeg")
+    if style not in ("ascii", "blocks"):
+        raise ValueError(f"Unbekannter Video-Stil: {style}")
+
+    # Block mode samples the upper and lower half of every terminal row.
+    sample_height = height * 2 if style == "blocks" else height
 
     command = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source),
         "-map", "0:v:0", "-an", "-sn", "-dn", "-vf",
-        f"fps={fps},scale={width}:{height}:flags=area,format=gray",
+        f"fps={fps},scale={width}:{sample_height}:flags=area,format=gray",
         "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1",
     ]
     completed = subprocess.run(command, capture_output=True, check=False)
@@ -156,19 +178,38 @@ def decode_video(
         error = completed.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"FFmpeg konnte das Video nicht lesen: {error}")
 
-    stride = width * height
+    stride = width * sample_height
     raw = completed.stdout
     if not raw or len(raw) % stride:
         raise ValueError("FFmpeg hat keine vollstaendigen Videoframes geliefert")
 
-    lookup = [palette[((255 - i) if invert else i) * (len(palette) - 1) // 255] for i in range(256)]
     frames: list[tuple[str, ...]] = []
-    for start in range(0, len(raw), stride):
-        frame = raw[start:start + stride]
-        frames.append(tuple(
-            "".join(lookup[value] for value in frame[row * width:(row + 1) * width])
-            for row in range(height)
-        ))
+    if style == "ascii":
+        # Identical mapping to the first version of visualizer.py.
+        lookup = [palette[((255 - i) if invert else i) * (len(palette) - 1) // 255]
+                  for i in range(256)]
+        for start in range(0, len(raw), stride):
+            frame = raw[start:start + stride]
+            frames.append(tuple(
+                "".join(lookup[value] for value in frame[row * width:(row + 1) * width])
+                for row in range(height)
+            ))
+    else:
+        # Two grayscale samples per cell give ▀/▄ meaningful geometry.
+        levels = bytes.maketrans(
+            bytes(range(256)), bytes(255 - i if invert else i for i in range(256))
+        )
+        for start in range(0, len(raw), stride):
+            frame = raw[start:start + stride].translate(levels)
+            rows = []
+            for row in range(height):
+                upper = frame[(2 * row) * width:(2 * row + 1) * width]
+                lower = frame[(2 * row + 1) * width:(2 * row + 2) * width]
+                rows.append("".join(
+                    block_character(a, b, palette, edge_threshold)
+                    for a, b in zip(upper, lower)
+                ))
+            frames.append(tuple(rows))
     return tuple(frames)
 
 
@@ -403,7 +444,12 @@ def main() -> None:
     parser.add_argument("--panel-width", type=int, default=24, help="Panel width in character cells (default: 24)")
     parser.add_argument("--panel-height", type=int, default=9, help="Panel height in character rows (default: 9)")
     parser.add_argument("--fps", type=int, default=10, help="ASCII animation frame rate (default: 10)")
-    parser.add_argument("--palette", default=DEFAULT_PALETTE, help="Dark-to-light ASCII character palette")
+    parser.add_argument("--video-style", choices=("ascii", "blocks"), default="ascii",
+                        help="Video-to-text rendering: original ASCII or shaded/half blocks")
+    parser.add_argument("--palette", default=None,
+                        help="Dark-to-light character palette (default depends on --video-style)")
+    parser.add_argument("--block-edge", type=int, default=70, metavar="N",
+                        help="Brightness difference needed for ▀/▄, 1–255 (default: 70)")
     parser.add_argument("--invert-video", action="store_true", help="Invert video brightness before ASCII conversion")
     args = parser.parse_args()
 
@@ -413,7 +459,12 @@ def main() -> None:
         parser.error("Panel positions, dimensions and --fps must be positive")
     if args.panel_col + args.panel_width - 1 > args.columns:
         parser.error("The panel extends beyond the configured number of columns")
-    if len(args.palette) < 2 or any(character_width(ch) != 1 for ch in args.palette):
+    if not 1 <= args.block_edge <= 255:
+        parser.error("--block-edge must be between 1 and 255")
+    palette = args.palette if args.palette is not None else (
+        DEFAULT_PALETTE if args.video_style == "ascii" else BLOCK_PALETTE
+    )
+    if len(palette) < 2 or any(character_width(ch) != 1 for ch in palette):
         parser.error("--palette needs at least two one-cell characters")
     if args.video is not None and args.demo_panel:
         parser.error("Use either --video or --demo-panel, not both")
@@ -433,7 +484,8 @@ def main() -> None:
             frames = (synthetic_frames(args.panel_width, args.panel_height, args.fps)
                       if args.demo_panel else decode_video(args.video, args.panel_width,
                                                            args.panel_height, args.fps,
-                                                           args.palette, args.invert_video))
+                                                           palette, args.invert_video,
+                                                           args.video_style, args.block_edge))
         except ValueError as error:
             parser.error(str(error))
         panels.append(AnimatedPanel(args.panel_col - 1, args.panel_row - 1,
