@@ -6,6 +6,7 @@
     "default_mode": "splitflap",
     "fps": 15,
     "show_mode": true,
+    "rotate_restore_fraction": 0.5,
     "durations": {
       "highlight": 0.65,
       "rotate": 1.0,

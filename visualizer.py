@@ -271,6 +271,7 @@ class GlitchEngine:
     def __init__(
         self, durations: dict[str, float], scripted: list[Glitch],
         initial_mode: str = "splitflap", fps: int = 15, show_mode: bool = True,
+        rotate_restore_fraction: float = 0.5,
     ):
         self.durations = durations
         self.scripted = scripted
@@ -278,6 +279,7 @@ class GlitchEngine:
         self.mode = initial_mode
         self.fps = fps
         self.show_mode = show_mode
+        self.rotate_restore_fraction = rotate_restore_fraction
         self.mode_changed_at = float("-inf")
         self.preview: tuple[int, int, int, int] | None = None
 
@@ -313,10 +315,20 @@ class GlitchEngine:
                     styles[x] = "\x1b[1;7m" if tick % 4 == 0 else "\x1b[1m"
                 elif effect.mode == "rotate":
                     if original.strip():
-                        first = (FLAP_GLYPHS.index(original.upper())
-                                 if original.upper() in FLAP_GLYPHS
-                                 else stable_noise(x, y, 0) % len(FLAP_GLYPHS))
-                        cells[x] = FLAP_GLYPHS[(first + tick) % len(FLAP_GLYPHS)]
+                        # In the last part of the effect, cells settle back to
+                        # their original glyph in a stable, dithered gradient.
+                        # A little fully restored time prevents a final snap.
+                        fade = self.rotate_restore_fraction
+                        restore_progress = 0.0
+                        if fade:
+                            restore_progress = max(0.0, min(1.0,
+                                (progress - (1.0 - fade)) / (fade * 0.9)))
+                        order = stable_noise(x, y, 0, salt=0xA5A5A5A5) / 0x100000000
+                        if restore_progress < order:
+                            first = (FLAP_GLYPHS.index(original.upper())
+                                     if original.upper() in FLAP_GLYPHS
+                                     else stable_noise(x, y, 0) % len(FLAP_GLYPHS))
+                            cells[x] = FLAP_GLYPHS[(first + tick) % len(FLAP_GLYPHS)]
                 elif effect.mode == "splitflap":
                     # Each column settles at a slightly different time.
                     column_progress = (x - effect.x) / max(1, effect.w - 1)
@@ -397,6 +409,10 @@ def configured_effects(data: dict) -> GlitchEngine:
     show_mode = section.get("show_mode", True)
     if not isinstance(show_mode, bool):
         raise ValueError("'effects.show_mode' muss true oder false sein")
+    restore_fraction = section.get("rotate_restore_fraction", 0.5)
+    if (type(restore_fraction) not in (int, float) or not math.isfinite(restore_fraction)
+            or not 0 <= restore_fraction <= 1):
+        raise ValueError("'effects.rotate_restore_fraction' muss zwischen 0 und 1 liegen")
     raw_events = section.get("events", [])
     if not isinstance(raw_events, list):
         raise ValueError("'effects.events' muss eine Liste sein")
@@ -425,7 +441,8 @@ def configured_effects(data: dict) -> GlitchEngine:
             raise ValueError(f"Effekt-Ereignis {index}: 'duration' muss positiv sein")
         events.append(Glitch(numeric["x"] - 1, numeric["y"] - 1, numeric["w"], numeric["h"],
                              float(at), float(duration), mode))
-    return GlitchEngine(durations, events, initial, fps, show_mode)
+    return GlitchEngine(durations, events, initial, fps, show_mode,
+                        float(restore_fraction))
 
 
 def load_config(path: Path) -> dict:
