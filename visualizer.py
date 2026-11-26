@@ -18,6 +18,7 @@ Controls:
     Mouse wheel / Up / Down / j / k  Scroll
     Left click / drag                 Glitch word / rectangular selection
     Right click / m                   Switch glitch effect
+    F1 / F2 / F3 / F4                  Highlight / Rotate / Splitflap / Corruption
     Page Up / Page Down             Scroll one screen
     Home / End / g / G              Beginning / end
     r                               Reload the source file
@@ -284,7 +285,10 @@ class GlitchEngine:
         self.preview: tuple[int, int, int, int] | None = None
 
     def cycle_mode(self, elapsed: float) -> None:
-        self.mode = FX_MODES[(FX_MODES.index(self.mode) + 1) % len(FX_MODES)]
+        self.set_mode(FX_MODES[(FX_MODES.index(self.mode) + 1) % len(FX_MODES)], elapsed)
+
+    def set_mode(self, mode: str, elapsed: float) -> None:
+        self.mode = mode
         self.mode_changed_at = elapsed
 
     def trigger(self, rect: tuple[int, int, int, int], elapsed: float) -> None:
@@ -346,7 +350,28 @@ class GlitchEngine:
             x0, y0, w, h = self.preview
             if y0 <= y < y0 + h:
                 for x in range(max(0, x0), min(len(cells), x0 + w)):
-                    styles[x] = "\x1b[7m"
+                    left, right = x == x0, x == x0 + w - 1
+                    top, bottom = y == y0, y == y0 + h - 1
+                    if not (left or right or top or bottom):
+                        continue  # Keep all interior ASCII art visible.
+                    if w == 1 and h == 1:
+                        frame = "┼"
+                    elif w == 1:
+                        frame = "│"
+                    elif h == 1:
+                        frame = "─"
+                    elif top and left:
+                        frame = "┌"
+                    elif top and right:
+                        frame = "┐"
+                    elif bottom and left:
+                        frame = "└"
+                    elif bottom and right:
+                        frame = "┘"
+                    else:
+                        frame = "─" if top or bottom else "│"
+                    cells[x] = frame
+                    styles[x] = "\x1b[1m"
 
 
 def styled_cells(cells: list[str], styles: list[str]) -> str:
@@ -649,6 +674,14 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
                 commands = {
                     (b"", b"A"): ("scroll", -1),
                     (b"", b"B"): ("scroll", 1),
+                    (b"", b"P"): ("fx_key", 0),
+                    (b"", b"Q"): ("fx_key", 1),
+                    (b"", b"R"): ("fx_key", 2),
+                    (b"", b"S"): ("fx_key", 3),
+                    (b"11", b"~"): ("fx_key", 0),
+                    (b"12", b"~"): ("fx_key", 1),
+                    (b"13", b"~"): ("fx_key", 2),
+                    (b"14", b"~"): ("fx_key", 3),
                     (b"5", b"~"): ("page", -1),
                     (b"6", b"~"): ("page", 1),
                     (b"", b"H"): ("home", 0),
@@ -663,6 +696,14 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
                 del buffer[0]
             else:
                 break
+        elif buffer.startswith(b"\x1bO"):
+            # Xterm SS3 function keys, used by many terminal emulators.
+            if len(buffer) < 3:
+                break
+            key = buffer[2]
+            if key in b"PQRS":
+                events.append(("fx_key", b"PQRS".index(key)))
+            del buffer[:3]
         elif buffer[0] == 27:
             # Unknown escape sequence, or a lone Escape key.
             if len(buffer) == 1:
@@ -759,6 +800,9 @@ def run(view: ScrollView, source: Path | None) -> None:
                 elif command == "mode" or command == "right_down":
                     if view.effects is not None:
                         view.effects.cycle_mode(animation_time())
+                elif command == "fx_key" and isinstance(amount, int):
+                    if view.effects is not None:
+                        view.effects.set_mode(FX_MODES[amount], animation_time())
                 elif command == "left_down" and isinstance(amount, tuple):
                     if view.effects is not None:
                         drag_anchor = document_position(amount)
