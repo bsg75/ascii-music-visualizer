@@ -7,6 +7,8 @@ Only the Python standard library is required; FFmpeg is used for video input.
 
 Usage:
     python3 visualizer.py --demo
+    python3 visualizer.py screens.txt --config visualizer.json
+    python3 visualizer.py --demo --config visualizer.json
     python3 visualizer.py screens.txt --demo-panel --panel-col 8 --panel-row 28
     python3 visualizer.py screens.txt --video spectrum.mp4 \
         --panel-col 8 --panel-row 28 --panel-width 24 --panel-height 9 --fps 10
@@ -14,6 +16,8 @@ Usage:
 
 Controls:
     Mouse wheel / Up / Down / j / k  Scroll
+    Left click / drag                 Glitch word / rectangular selection
+    Right click / m                   Switch glitch effect
     Page Up / Page Down             Scroll one screen
     Home / End / g / G              Beginning / end
     r                               Reload the source file
@@ -29,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import math
 import os
 from pathlib import Path
@@ -48,6 +53,15 @@ SGR_MOUSE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
 CSI = re.compile(rb"^\x1b\[([0-9;?]*)([A-Za-z~])")
 DEFAULT_PALETTE = " .:-=+*#%@"
 BLOCK_PALETTE = " ░▒▓█"
+FX_MODES = ("highlight", "rotate", "splitflap", "corruption")
+FX_DEFAULT_DURATIONS = {
+    "highlight": 0.65,
+    "rotate": 1.0,
+    "splitflap": 2.0,
+    "corruption": 1.5,
+}
+FLAP_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -"
+GLITCH_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@%!?░▒▓█"
 
 
 def character_width(character: str) -> int:
@@ -228,15 +242,274 @@ class AnimatedPanel:
         return self.frames[int(max(0.0, elapsed) * self.fps) % len(self.frames)]
 
 
+@dataclass(frozen=True)
+class Glitch:
+    """One temporary effect in global (zero-based) document coordinates."""
+
+    x: int
+    y: int
+    w: int
+    h: int
+    start: float
+    duration: float
+    mode: str
+
+    def active(self, elapsed: float) -> bool:
+        return self.start <= elapsed < self.start + self.duration
+
+
+def stable_noise(x: int, y: int, frame: int, salt: int = 0) -> int:
+    """Deterministic flicker; no global RNG state or Python hash randomization."""
+    n = ((x + 1) * 73856093) ^ ((y + 1) * 19349663) ^ ((frame + 1) * 83492791) ^ salt
+    n &= 0xFFFFFFFF
+    n ^= n >> 15
+    n = (n * 2246822519) & 0xFFFFFFFF
+    return n ^ (n >> 13)
+
+
+class GlitchEngine:
+    def __init__(
+        self, durations: dict[str, float], scripted: list[Glitch],
+        initial_mode: str = "splitflap", fps: int = 15, show_mode: bool = True,
+    ):
+        self.durations = durations
+        self.scripted = scripted
+        self.interactive: list[Glitch] = []
+        self.mode = initial_mode
+        self.fps = fps
+        self.show_mode = show_mode
+        self.mode_changed_at = float("-inf")
+        self.preview: tuple[int, int, int, int] | None = None
+
+    def cycle_mode(self, elapsed: float) -> None:
+        self.mode = FX_MODES[(FX_MODES.index(self.mode) + 1) % len(FX_MODES)]
+        self.mode_changed_at = elapsed
+
+    def trigger(self, rect: tuple[int, int, int, int], elapsed: float) -> None:
+        x, y, w, h = rect
+        self.interactive.append(Glitch(x, y, w, h, elapsed, self.durations[self.mode], self.mode))
+        # Keep only current events so long recordings do not grow unbounded.
+        self.interactive = [g for g in self.interactive if g.active(elapsed)]
+
+    def active(self, elapsed: float) -> list[Glitch]:
+        self.interactive = [g for g in self.interactive if g.active(elapsed)]
+        return [g for g in self.scripted if g.active(elapsed)] + self.interactive
+
+    def paint_row(
+        self, cells: list[str], styles: list[str], y: int,
+        elapsed: float, events: list[Glitch],
+    ) -> None:
+        for effect in events:
+            if not effect.y <= y < effect.y + effect.h:
+                continue
+            progress = (elapsed - effect.start) / effect.duration
+            tick = int((elapsed - effect.start) * self.fps)
+            for x in range(max(0, effect.x), min(len(cells), effect.x + effect.w)):
+                original = cells[x]
+                if not original and effect.mode != "corruption":
+                    continue  # Second cell of a double-width Unicode glyph.
+                seed = stable_noise(x, y, tick)
+                if effect.mode == "highlight":
+                    styles[x] = "\x1b[1;7m" if tick % 4 == 0 else "\x1b[1m"
+                elif effect.mode == "rotate":
+                    if original.strip():
+                        first = (FLAP_GLYPHS.index(original.upper())
+                                 if original.upper() in FLAP_GLYPHS
+                                 else stable_noise(x, y, 0) % len(FLAP_GLYPHS))
+                        cells[x] = FLAP_GLYPHS[(first + tick) % len(FLAP_GLYPHS)]
+                elif effect.mode == "splitflap":
+                    # Each column settles at a slightly different time.
+                    column_progress = (x - effect.x) / max(1, effect.w - 1)
+                    settle_at = 0.60 + 0.35 * column_progress
+                    if progress < settle_at:
+                        first = stable_noise(x, y, 0) % len(FLAP_GLYPHS)
+                        cells[x] = FLAP_GLYPHS[(first + tick) % len(FLAP_GLYPHS)]
+                elif effect.mode == "corruption":
+                    # Noise builds up and fades out; different cells flicker independently.
+                    strength = math.sin(math.pi * progress)
+                    if seed % 100 < 80 * strength:
+                        cells[x] = GLITCH_GLYPHS[seed % len(GLITCH_GLYPHS)]
+
+        if self.preview is not None:
+            x0, y0, w, h = self.preview
+            if y0 <= y < y0 + h:
+                for x in range(max(0, x0), min(len(cells), x0 + w)):
+                    styles[x] = "\x1b[7m"
+
+
+def styled_cells(cells: list[str], styles: list[str]) -> str:
+    """Group contiguous ANSI styles, restoring normal text after each region."""
+    result: list[str] = []
+    current = ""
+    for character, style in zip(cells, styles):
+        if style != current:
+            if current:
+                result.append("\x1b[0m")
+            if style:
+                result.append(style)
+            current = style
+        result.append(character)
+    if current:
+        result.append("\x1b[0m")
+    return "".join(result).rstrip(" ")
+
+
+def rectangle(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int, int, int]:
+    x0, y0 = min(a[0], b[0]), min(a[1], b[1])
+    return x0, y0, abs(a[0] - b[0]) + 1, abs(a[1] - b[1]) + 1
+
+
+def word_rectangle(lines: list[str], x: int, y: int, columns: int) -> tuple[int, int, int, int]:
+    """Click a normal word; use a single character for non-word ASCII graphics."""
+    if not 0 <= y < len(lines):
+        return (x, y, 1, 1)
+    cells = expand_cells(lines[y], columns)
+    if not 0 <= x < len(cells) or not (cells[x].isalnum() or cells[x] == "_"):
+        return (x, y, 1, 1)
+    left, right = x, x + 1
+    while left > 0 and (cells[left - 1].isalnum() or cells[left - 1] == "_"):
+        left -= 1
+    while right < len(cells) and (cells[right].isalnum() or cells[right] == "_"):
+        right += 1
+    return left, y, right - left, 1
+
+
+def configured_effects(data: dict) -> GlitchEngine:
+    section = data.get("effects", {})
+    if not isinstance(section, dict):
+        raise ValueError("'effects' muss ein JSON-Objekt sein")
+    durations = FX_DEFAULT_DURATIONS.copy()
+    overrides = section.get("durations", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("'effects.durations' muss ein JSON-Objekt sein")
+    for mode, value in overrides.items():
+        if mode not in FX_MODES:
+            raise ValueError(f"Unbekannter Effekt in 'durations': {mode}")
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Dauer fuer '{mode}' muss eine positive Sekundenzahl sein")
+        durations[mode] = float(value)
+    initial = section.get("default_mode", "splitflap")
+    if initial not in FX_MODES:
+        raise ValueError(f"Unbekannter 'default_mode': {initial}")
+    fps = section.get("fps", 15)
+    if type(fps) is not int or fps < 1:
+        raise ValueError("'effects.fps' muss eine positive Ganzzahl sein")
+    show_mode = section.get("show_mode", True)
+    if not isinstance(show_mode, bool):
+        raise ValueError("'effects.show_mode' muss true oder false sein")
+    raw_events = section.get("events", [])
+    if not isinstance(raw_events, list):
+        raise ValueError("'effects.events' muss eine Liste sein")
+    events = []
+    for index, item in enumerate(raw_events, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Effekt-Ereignis {index} muss ein JSON-Objekt sein")
+        if not isinstance(item.get("enabled", True), bool):
+            raise ValueError(f"Effekt-Ereignis {index}: 'enabled' muss boolesch sein")
+        if not item.get("enabled", True):
+            continue
+        mode = item.get("mode", initial)
+        if mode not in FX_MODES:
+            raise ValueError(f"Effekt-Ereignis {index}: unbekannter Modus {mode}")
+        numeric = {}
+        for name in ("x", "y", "w", "h"):
+            value = item.get(name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"Effekt-Ereignis {index}: '{name}' muss positiv ganzzahlig sein")
+            numeric[name] = value
+        at = item.get("at")
+        duration = item.get("duration", durations[mode])
+        if type(at) not in (int, float) or not math.isfinite(at) or at < 0:
+            raise ValueError(f"Effekt-Ereignis {index}: 'at' muss eine Sekundenzahl ab 0 sein")
+        if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+            raise ValueError(f"Effekt-Ereignis {index}: 'duration' muss positiv sein")
+        events.append(Glitch(numeric["x"] - 1, numeric["y"] - 1, numeric["w"], numeric["h"],
+                             float(at), float(duration), mode))
+    return GlitchEngine(durations, events, initial, fps, show_mode)
+
+
+def load_config(path: Path) -> dict:
+    """Load a panel layout; all paths inside it are relative to its directory."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"Konfiguration nicht lesbar: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError("Konfiguration muss ein JSON-Objekt sein")
+    if not isinstance(data.get("panels", []), list):
+        raise ValueError("'panels' muss eine Liste sein")
+    return data
+
+
+def configured_panels(data: dict, config_path: Path, columns: int) -> list[AnimatedPanel]:
+    """Build independently animated panels from a JSON configuration."""
+    result: list[AnimatedPanel] = []
+    for index, spec in enumerate(data.get("panels", []), start=1):
+        prefix = f"Panel {index}"
+        if not isinstance(spec, dict):
+            raise ValueError(f"{prefix}: Eintrag muss ein JSON-Objekt sein")
+        if not isinstance(spec.get("enabled", True), bool):
+            raise ValueError(f"{prefix}: 'enabled' muss true oder false sein")
+        if not spec.get("enabled", True):
+            continue
+
+        dimensions = {}
+        for key in ("x", "y", "w", "h", "fps"):
+            value = spec.get(key)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{prefix}: '{key}' muss eine positive Ganzzahl sein")
+            dimensions[key] = value
+        x, y, w, h, fps = (dimensions[key] for key in ("x", "y", "w", "h", "fps"))
+        if x + w - 1 > columns:
+            raise ValueError(f"{prefix}: ragt rechts ueber {columns} Spalten hinaus")
+
+        mode = spec.get("mode", "ascii")
+        if mode not in ("ascii", "blocks"):
+            raise ValueError(f"{prefix}: 'mode' muss 'ascii' oder 'blocks' sein")
+        palette = spec.get("palette", DEFAULT_PALETTE if mode == "ascii" else BLOCK_PALETTE)
+        if not isinstance(palette, str) or len(palette) < 2 or any(
+            character_width(ch) != 1 for ch in palette
+        ):
+            raise ValueError(f"{prefix}: 'palette' benoetigt mindestens zwei einspaltige Zeichen")
+        edge = spec.get("block_edge", 70)
+        if type(edge) is not int or not 1 <= edge <= 255:
+            raise ValueError(f"{prefix}: 'block_edge' muss zwischen 1 und 255 liegen")
+        invert = spec.get("invert", False)
+        if not isinstance(invert, bool):
+            raise ValueError(f"{prefix}: 'invert' muss true oder false sein")
+        demo = spec.get("demo", False)
+        if not isinstance(demo, bool):
+            raise ValueError(f"{prefix}: 'demo' muss true oder false sein")
+        filename = spec.get("video")
+        if demo and filename:
+            raise ValueError(f"{prefix}: entweder 'demo' oder 'video' verwenden")
+        if not demo and (not isinstance(filename, str) or not filename):
+            raise ValueError(f"{prefix}: 'video' fehlt")
+
+        if demo:
+            frames = synthetic_frames(w, h, fps)
+        else:
+            source = (config_path.parent / filename).resolve()
+            print(f"Konvertiere {prefix}: {source.name} ({fps} fps, {mode}) ...", file=sys.stderr, flush=True)
+            try:
+                frames = decode_video(source, w, h, fps, palette, invert, mode, edge)
+            except ValueError as error:
+                raise ValueError(f"{prefix}: {error}") from error
+        result.append(AnimatedPanel(x - 1, y - 1, w, h, fps, frames))
+    return result
+
+
 class ScrollView:
     def __init__(
         self, lines: list[str], maximum_columns: int, wheel_lines: int,
         panels: list[AnimatedPanel] | None = None,
+        effects: GlitchEngine | None = None,
     ):
         self.lines = lines
         self.maximum_columns = maximum_columns
         self.wheel_lines = wheel_lines
         self.panels = panels or []
+        self.effects = effects
         self.top = 0
         self.columns = 0
         self.rows = 0
@@ -244,7 +517,13 @@ class ScrollView:
 
     @property
     def last_top(self) -> int:
-        return max(0, len(self.lines) - self.rows)
+        document_end = max(
+            len(self.lines),
+            max((panel.row + panel.height for panel in self.panels), default=0),
+            max((effect.y + effect.h for effect in self.effects.scripted), default=0)
+            if self.effects is not None else 0,
+        )
+        return max(0, document_end - self.rows)
 
     def scroll(self, amount: int) -> bool:
         new_top = max(0, min(self.top + amount, self.last_top))
@@ -266,13 +545,22 @@ class ScrollView:
 
         active = [(panel, panel.frame_at(elapsed)) for panel in self.panels
                   if panel.row < self.top + rows and panel.row + panel.height > self.top]
+        active_effects = self.effects.active(elapsed) if self.effects is not None else []
+        hud_active = (self.effects is not None and self.effects.show_mode
+                      and 0 <= elapsed - self.effects.mode_changed_at < 1.3)
         view = []
         for screen_row in range(rows):
             world_row = self.top + screen_row
             line = self.lines[world_row] if world_row < len(self.lines) else ""
             overlays = [(panel, frame[world_row - panel.row]) for panel, frame in active
                         if panel.row <= world_row < panel.row + panel.height]
-            if not overlays:
+            has_effect = any(effect.y <= world_row < effect.y + effect.h
+                             for effect in active_effects)
+            has_preview = (self.effects is not None and self.effects.preview is not None
+                           and self.effects.preview[1] <= world_row
+                           < self.effects.preview[1] + self.effects.preview[3])
+            has_hud = hud_active and screen_row == 0
+            if not (overlays or has_effect or has_preview or has_hud):
                 view.append(fit_line(line, columns))
                 continue
 
@@ -283,7 +571,16 @@ class ScrollView:
                     start = max(0, panel.column)
                     end = min(columns, panel.column + panel.width)
                     cells[start:end] = list(frame_line[start - panel.column:end - panel.column])
-            view.append("".join(cells).rstrip(" "))
+            styles = [""] * columns
+            if self.effects is not None:
+                self.effects.paint_row(cells, styles, world_row, elapsed, active_effects)
+                if has_hud:
+                    label = f" FX: {self.effects.mode.upper()} "
+                    start = max(0, columns - len(label))
+                    for column, character in enumerate(label[:columns - start], start):
+                        cells[column] = character
+                        styles[column] = "\x1b[1;7m"
+            view.append(styled_cells(cells, styles))
 
         output = [ESC + "[2J"] if force else []
         for row, line in enumerate(view):
@@ -295,16 +592,26 @@ class ScrollView:
         self.previous = view
 
 
-def parse_events(buffer: bytearray) -> list[tuple[str, int]]:
+def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
     """Extract terminal input; leave unfinished escape sequences buffered."""
-    events: list[tuple[str, int]] = []
+    events: list[tuple[str, int | tuple[int, int]]] = []
     while buffer:
         if buffer.startswith(b"\x1b[<"):
             match = SGR_MOUSE.match(buffer)
             if match:
-                button = int(match.group(1)) & 0b11000011
+                code = int(match.group(1))
+                button = code & 0b11000011
+                pos = (int(match.group(2)) - 1, int(match.group(3)) - 1)
                 if match.group(4) == b"M" and button in (64, 65):
                     events.append(("wheel", -1 if button == 64 else 1))
+                elif code & 32 and code & 3 == 0:
+                    events.append(("left_drag", pos))
+                elif match.group(4) == b"m" and code & 3 == 0:
+                    events.append(("left_up", pos))
+                elif match.group(4) == b"M" and code & 3 == 0:
+                    events.append(("left_down", pos))
+                elif match.group(4) == b"M" and code & 3 == 2:
+                    events.append(("right_down", pos))
                 del buffer[: match.end()]
             elif len(buffer) > 64:
                 del buffer[0]
@@ -358,6 +665,8 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int]]:
                 events.append(("reload", 0))
             elif key == " ":
                 events.append(("pause", 0))
+            elif key == "m":
+                events.append(("mode", 0))
     return events
 
 
@@ -371,17 +680,26 @@ def run(view: ScrollView, source: Path | None) -> None:
     input_buffer = bytearray()
     clock_started = time.monotonic()
     frozen_at: float | None = None
-    frame_timeout = min(0.15, 0.5 / max((p.fps for p in view.panels), default=1))
+    maximum_fps = max([panel.fps for panel in view.panels]
+                      + ([view.effects.fps] if view.effects is not None else [1]))
+    frame_timeout = min(0.15, 0.5 / maximum_fps)
+    drag_anchor: tuple[int, int] | None = None
+    drag_current: tuple[int, int] | None = None
+
+    def document_position(pos: tuple[int, int]) -> tuple[int, int]:
+        col = max(0, min(pos[0], view.columns - 1))
+        row = max(0, min(pos[1], view.rows - 1)) + view.top
+        return col, row
 
     def animation_time() -> float:
         return frozen_at if frozen_at is not None else time.monotonic() - clock_started
 
     try:
         tty.setcbreak(stdin_fd)
-        # Alternate screen, hide cursor, disable autowrap, enable SGR mouse.
+        # Alternate screen, hide cursor, disable autowrap; SGR mouse with drag.
         os.write(stdout_fd, (
             ESC + "[?1049h" + ESC + "[?25l" + ESC + "[?7l"
-            + ESC + "[?1006h" + ESC + "[?1000h"
+            + ESC + "[?1006h" + ESC + "[?1000h" + ESC + "[?1002h"
         ).encode())
         view.refresh(force=True, elapsed=animation_time())
 
@@ -421,11 +739,34 @@ def run(view: ScrollView, source: Path | None) -> None:
                     else:
                         clock_started = time.monotonic() - frozen_at
                         frozen_at = None
+                elif command == "mode" or command == "right_down":
+                    if view.effects is not None:
+                        view.effects.cycle_mode(animation_time())
+                elif command == "left_down" and isinstance(amount, tuple):
+                    if view.effects is not None:
+                        drag_anchor = document_position(amount)
+                        drag_current = drag_anchor
+                        view.effects.preview = rectangle(drag_anchor, drag_anchor)
+                elif command == "left_drag" and isinstance(amount, tuple):
+                    if view.effects is not None and drag_anchor is not None:
+                        drag_current = document_position(amount)
+                        view.effects.preview = rectangle(drag_anchor, drag_current)
+                elif command == "left_up" and isinstance(amount, tuple):
+                    if view.effects is not None and drag_anchor is not None:
+                        drag_current = document_position(amount)
+                        if drag_anchor == drag_current:
+                            target = word_rectangle(view.lines, drag_anchor[0], drag_anchor[1], view.columns)
+                        else:
+                            target = rectangle(drag_anchor, drag_current)
+                        view.effects.preview = None
+                        view.effects.trigger(target, animation_time())
+                    drag_anchor = None
+                    drag_current = None
             view.refresh(elapsed=animation_time())
     finally:
         # Always restore mouse handling and the original terminal screen.
         os.write(stdout_fd, (
-            ESC + "[?1000l" + ESC + "[?1006l" + ESC + "[?7h"
+            ESC + "[?1002l" + ESC + "[?1000l" + ESC + "[?1006l" + ESC + "[?7h"
             + ESC + "[?25h" + ESC + "[0m" + ESC + "[?1049l"
         ).encode())
         termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_mode)
@@ -434,6 +775,7 @@ def run(view: ScrollView, source: Path | None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("file", nargs="?", type=Path, help="UTF-8 text file with screens arranged vertically")
+    parser.add_argument("--config", type=Path, help="JSON configuration for any number of video panels")
     parser.add_argument("--demo", action="store_true", help="Use 600 generated test lines")
     parser.add_argument("--columns", type=int, default=120, help="Maximum canvas width (default: 120 terminal cells)")
     parser.add_argument("--wheel-lines", type=int, default=3, help="Lines per wheel step (default: 3)")
@@ -453,12 +795,33 @@ def main() -> None:
     parser.add_argument("--invert-video", action="store_true", help="Invert video brightness before ASCII conversion")
     args = parser.parse_args()
 
+    config = None
+    if args.config is not None:
+        try:
+            config = load_config(args.config)
+        except ValueError as error:
+            parser.error(str(error))
+        # Config values take precedence; the positional file can override ascii_file.
+        for key in ("columns", "wheel_lines"):
+            if key in config:
+                value = config[key]
+                if type(value) is not int or value < 1:
+                    parser.error(f"'{key}' in der Konfiguration muss eine positive Ganzzahl sein")
+                setattr(args, key, value)
+        if args.file is None and not args.demo and config.get("ascii_file") is not None:
+            if not isinstance(config["ascii_file"], str) or not config["ascii_file"]:
+                parser.error("'ascii_file' muss ein nichtleerer Dateipfad sein")
+            args.file = args.config.parent / config["ascii_file"]
+        if args.video is not None or args.demo_panel:
+            parser.error("Bei --config Panels in JSON festlegen; --video/--demo-panel nicht kombinieren")
+
     if args.columns < 1 or args.wheel_lines < 1:
         parser.error("--columns and --wheel-lines must be positive")
-    if args.panel_col < 1 or args.panel_row < 1 or args.panel_width < 1 or args.panel_height < 1 or args.fps < 1:
-        parser.error("Panel positions, dimensions and --fps must be positive")
-    if args.panel_col + args.panel_width - 1 > args.columns:
-        parser.error("The panel extends beyond the configured number of columns")
+    if config is None:
+        if args.panel_col < 1 or args.panel_row < 1 or args.panel_width < 1 or args.panel_height < 1 or args.fps < 1:
+            parser.error("Panel positions, dimensions and --fps must be positive")
+        if args.panel_col + args.panel_width - 1 > args.columns:
+            parser.error("The panel extends beyond the configured number of columns")
     if not 1 <= args.block_edge <= 255:
         parser.error("--block-edge must be between 1 and 255")
     palette = args.palette if args.palette is not None else (
@@ -477,19 +840,30 @@ def main() -> None:
         parser.error(str(error))
 
     panels = []
-    if args.demo and args.video is None:
-        args.demo_panel = True
-    if args.demo_panel or args.video is not None:
+    if config is not None:
         try:
-            frames = (synthetic_frames(args.panel_width, args.panel_height, args.fps)
-                      if args.demo_panel else decode_video(args.video, args.panel_width,
-                                                           args.panel_height, args.fps,
-                                                           palette, args.invert_video,
-                                                           args.video_style, args.block_edge))
+            panels = configured_panels(config, args.config, args.columns)
         except ValueError as error:
             parser.error(str(error))
-        panels.append(AnimatedPanel(args.panel_col - 1, args.panel_row - 1,
-                                    args.panel_width, args.panel_height, args.fps, frames))
+    else:
+        if args.demo and args.video is None:
+            args.demo_panel = True
+        if args.demo_panel or args.video is not None:
+            try:
+                frames = (synthetic_frames(args.panel_width, args.panel_height, args.fps)
+                          if args.demo_panel else decode_video(args.video, args.panel_width,
+                                                               args.panel_height, args.fps,
+                                                               palette, args.invert_video,
+                                                               args.video_style, args.block_edge))
+            except ValueError as error:
+                parser.error(str(error))
+            panels.append(AnimatedPanel(args.panel_col - 1, args.panel_row - 1,
+                                        args.panel_width, args.panel_height, args.fps, frames))
+
+    try:
+        effects = configured_effects(config or {})
+    except ValueError as error:
+        parser.error(str(error))
 
     widest = max(map(display_width, lines), default=0)
     terminal_width = os.get_terminal_size(sys.stdout.fileno()).columns if sys.stdout.isatty() else 0
@@ -500,7 +874,8 @@ def main() -> None:
             file=sys.stderr,
         )
     try:
-        run(ScrollView(lines, args.columns, args.wheel_lines, panels), None if args.demo else args.file)
+        run(ScrollView(lines, args.columns, args.wheel_lines, panels, effects),
+            None if args.demo else args.file)
     except KeyboardInterrupt:
         pass
 

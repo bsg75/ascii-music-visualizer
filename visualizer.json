@@ -1,0 +1,82 @@
+{
+  "ascii_file": "screens.txt",
+  "columns": 120,
+  "wheel_lines": 3,
+  "effects": {
+    "default_mode": "splitflap",
+    "fps": 15,
+    "show_mode": true,
+    "durations": {
+      "highlight": 0.65,
+      "rotate": 1.0,
+      "splitflap": 2.0,
+      "corruption": 1.5
+    },
+    "events": [
+      {
+        "enabled": true,
+        "at": 2.0,
+        "x": 12,
+        "y": 5,
+        "w": 28,
+        "h": 2,
+        "mode": "splitflap",
+        "duration": 2.3
+      },
+      {
+        "enabled": false,
+        "at": 10.0,
+        "x": 80,
+        "y": 25,
+        "w": 35,
+        "h": 11,
+        "mode": "corruption"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "enabled": true,
+      "demo": true,
+      "x": 8,
+      "y": 28,
+      "w": 18,
+      "h": 8,
+      "fps": 10,
+      "mode": "blocks"
+    },
+    {
+      "enabled": false,
+      "video": "videos/vu_right.mp4",
+      "x": 30,
+      "y": 28,
+      "w": 18,
+      "h": 8,
+      "fps": 10,
+      "mode": "blocks"
+    },
+    {
+      "enabled": false,
+      "video": "videos/fft.mp4",
+      "x": 53,
+      "y": 28,
+      "w": 18,
+      "h": 8,
+      "fps": 15,
+      "mode": "ascii",
+      "palette": " .:-=+*#%@"
+    },
+    {
+      "enabled": false,
+      "video": "videos/spectrogram.mp4",
+      "x": 80,
+      "y": 25,
+      "w": 35,
+      "h": 11,
+      "fps": 8,
+      "mode": "blocks",
+      "block_edge": 70,
+      "invert": false
+    }
+  ]
+}
