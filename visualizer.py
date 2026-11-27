@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -43,10 +45,12 @@ import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
 import unicodedata
+import zlib
 
 
 ESC = "\x1b"
@@ -63,6 +67,7 @@ FX_DEFAULT_DURATIONS = {
 }
 FLAP_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -"
 GLITCH_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@%!?░▒▓█"
+VIDEO_CACHE_FORMAT = 1
 
 
 def character_width(character: str) -> int:
@@ -167,17 +172,95 @@ def block_character(upper: int, lower: int, palette: str, edge_threshold: int) -
     return palette[brightness * (len(palette) - 1) // 255]
 
 
+def default_video_cache_dir() -> Path:
+    """Use the standard persistent user cache when no JSON path is supplied."""
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    root = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".cache"
+    return root / "visualizer"
+
+
+def video_cache_path(
+    cache_dir: Path, source: Path, width: int, height: int, fps: int,
+    palette: str, invert: bool, style: str, edge_threshold: int,
+) -> Path:
+    """Hash source metadata and every conversion setting for safe invalidation."""
+    stat = source.stat()
+    settings = {
+        "version": VIDEO_CACHE_FORMAT,
+        "source": str(source.resolve()),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+        "ctime_ns": stat.st_ctime_ns,
+        "width": width, "height": height, "fps": fps,
+        "palette": palette, "invert": invert, "style": style,
+        "block_edge": edge_threshold,
+    }
+    digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest()
+    return cache_dir / f"{digest}.json.gz"
+
+
+def read_video_cache(path: Path, width: int, height: int) -> tuple[tuple[str, ...], ...] | None:
+    """Load a validated cache. Bad/incomplete files are simply cache misses."""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, EOFError, UnicodeError, json.JSONDecodeError, zlib.error):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != VIDEO_CACHE_FORMAT:
+        return None
+    saved = payload.get("frames")
+    if not isinstance(saved, list) or not saved:
+        return None
+    if any(not isinstance(frame, list) or len(frame) != height or
+           any(not isinstance(row, str) or len(row) != width for row in frame)
+           for frame in saved):
+        return None
+    return tuple(tuple(frame) for frame in saved)
+
+
+def write_video_cache(path: Path, frames: tuple[tuple[str, ...], ...]) -> None:
+    """Write atomically, so an interrupted conversion cannot corrupt the cache."""
+    temporary: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".visualizer-", suffix=".tmp",
+            dir=path.parent, delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=1) as compressed:
+                compressed.write(json.dumps(
+                    {"version": VIDEO_CACHE_FORMAT, "frames": frames},
+                    ensure_ascii=False, separators=(",", ":"),
+                ).encode("utf-8"))
+        os.replace(temporary, path)
+    except OSError as error:
+        print(f"Hinweis: Video-Cache konnte nicht gespeichert werden: {error}", file=sys.stderr)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def decode_video(
     source: Path, width: int, height: int, fps: int, palette: str, invert: bool,
-    style: str = "ascii", edge_threshold: int = 70,
+    style: str = "ascii", edge_threshold: int = 70, cache_dir: Path | None = None,
 ) -> tuple[tuple[str, ...], ...]:
-    """Decode video once into ASCII or shaded/half-block terminal frames."""
+    """Decode video into terminal frames; reuse persistent frames if available."""
     if not source.is_file():
         raise ValueError(f"Videodatei nicht gefunden: {source}")
-    if shutil.which("ffmpeg") is None:
-        raise ValueError("FFmpeg fehlt. Unter Arch: sudo pacman -S ffmpeg")
     if style not in ("ascii", "blocks"):
         raise ValueError(f"Unbekannter Video-Stil: {style}")
+    cache_path = (video_cache_path(cache_dir, source, width, height, fps, palette,
+                                   invert, style, edge_threshold)
+                  if cache_dir is not None else None)
+    if cache_path is not None:
+        cached = read_video_cache(cache_path, width, height)
+        if cached is not None:
+            print(f"Video-Cache: {source.name} ({fps} fps, {style})", file=sys.stderr)
+            return cached
+    if shutil.which("ffmpeg") is None:
+        raise ValueError("FFmpeg fehlt. Unter Arch: sudo pacman -S ffmpeg")
+    print(f"Dekodiere: {source.name} ({fps} fps, {style}) ...", file=sys.stderr, flush=True)
 
     # Block mode samples the upper and lower half of every terminal row.
     sample_height = height * 2 if style == "blocks" else height
@@ -225,7 +308,10 @@ def decode_video(
                     for a, b in zip(upper, lower)
                 ))
             frames.append(tuple(rows))
-    return tuple(frames)
+    result = tuple(frames)
+    if cache_path is not None:
+        write_video_cache(cache_path, result)
+    return result
 
 
 @dataclass(frozen=True)
@@ -272,7 +358,7 @@ class GlitchEngine:
     def __init__(
         self, durations: dict[str, float], scripted: list[Glitch],
         initial_mode: str = "splitflap", fps: int = 15, show_mode: bool = True,
-        rotate_restore_fraction: float = 0.5,
+        rotate_restore_fraction: float = 0.5, rotate_fade_in_fraction: float = 0.0,
     ):
         self.durations = durations
         self.scripted = scripted
@@ -281,6 +367,7 @@ class GlitchEngine:
         self.fps = fps
         self.show_mode = show_mode
         self.rotate_restore_fraction = rotate_restore_fraction
+        self.rotate_fade_in_fraction = rotate_fade_in_fraction
         self.mode_changed_at = float("-inf")
         self.preview: tuple[int, int, int, int] | None = None
 
@@ -319,16 +406,19 @@ class GlitchEngine:
                     styles[x] = "\x1b[1;7m" if tick % 4 == 0 else "\x1b[1m"
                 elif effect.mode == "rotate":
                     if original.strip():
-                        # In the last part of the effect, cells settle back to
-                        # their original glyph in a stable, dithered gradient.
-                        # A little fully restored time prevents a final snap.
+                        # Stable, per-cell thresholds make both fades gradual:
+                        # once a character starts/stops rotating, it stays so.
+                        intro = self.rotate_fade_in_fraction
+                        intro_progress = (max(0.0, min(1.0,
+                            progress / (intro * 0.9))) if intro else 1.0)
+                        intro_order = stable_noise(x, y, 0, salt=0x6C8E9CF5) / 0x100000000
                         fade = self.rotate_restore_fraction
                         restore_progress = 0.0
                         if fade:
                             restore_progress = max(0.0, min(1.0,
                                 (progress - (1.0 - fade)) / (fade * 0.9)))
                         order = stable_noise(x, y, 0, salt=0xA5A5A5A5) / 0x100000000
-                        if restore_progress < order:
+                        if intro_progress >= intro_order and restore_progress < order:
                             first = (FLAP_GLYPHS.index(original.upper())
                                      if original.upper() in FLAP_GLYPHS
                                      else stable_noise(x, y, 0) % len(FLAP_GLYPHS))
@@ -438,6 +528,10 @@ def configured_effects(data: dict) -> GlitchEngine:
     if (type(restore_fraction) not in (int, float) or not math.isfinite(restore_fraction)
             or not 0 <= restore_fraction <= 1):
         raise ValueError("'effects.rotate_restore_fraction' muss zwischen 0 und 1 liegen")
+    fade_in_fraction = section.get("rotate_fade_in_fraction", 0.0)
+    if (type(fade_in_fraction) not in (int, float) or not math.isfinite(fade_in_fraction)
+            or not 0 <= fade_in_fraction <= 1):
+        raise ValueError("'effects.rotate_fade_in_fraction' muss zwischen 0 und 1 liegen")
     raw_events = section.get("events", [])
     if not isinstance(raw_events, list):
         raise ValueError("'effects.events' muss eine Liste sein")
@@ -467,7 +561,7 @@ def configured_effects(data: dict) -> GlitchEngine:
         events.append(Glitch(numeric["x"] - 1, numeric["y"] - 1, numeric["w"], numeric["h"],
                              float(at), float(duration), mode))
     return GlitchEngine(durations, events, initial, fps, show_mode,
-                        float(restore_fraction))
+                        float(restore_fraction), float(fade_in_fraction))
 
 
 def load_config(path: Path) -> dict:
@@ -483,9 +577,29 @@ def load_config(path: Path) -> dict:
     return data
 
 
+def configured_video_cache(data: dict, config_path: Path) -> Path | None:
+    """Optional project-local cache; all relative paths use the JSON directory."""
+    section = data.get("video_cache", {})
+    if not isinstance(section, dict):
+        raise ValueError("'video_cache' muss ein JSON-Objekt sein")
+    enabled = section.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("'video_cache.enabled' muss true oder false sein")
+    directory = section.get("directory")
+    if directory is not None and (not isinstance(directory, str) or not directory.strip()):
+        raise ValueError("'video_cache.directory' muss ein nichtleerer Pfad sein")
+    if not enabled:
+        return None
+    if directory is None:
+        return default_video_cache_dir()
+    path = Path(directory).expanduser()
+    return (path if path.is_absolute() else config_path.parent / path).resolve()
+
+
 def configured_panels(data: dict, config_path: Path, columns: int) -> list[AnimatedPanel]:
     """Build independently animated panels from a JSON configuration."""
     result: list[AnimatedPanel] = []
+    cache_dir = configured_video_cache(data, config_path)
     for index, spec in enumerate(data.get("panels", []), start=1):
         prefix = f"Panel {index}"
         if not isinstance(spec, dict):
@@ -532,9 +646,9 @@ def configured_panels(data: dict, config_path: Path, columns: int) -> list[Anima
             frames = synthetic_frames(w, h, fps)
         else:
             source = (config_path.parent / filename).resolve()
-            print(f"Konvertiere {prefix}: {source.name} ({fps} fps, {mode}) ...", file=sys.stderr, flush=True)
             try:
-                frames = decode_video(source, w, h, fps, palette, invert, mode, edge)
+                frames = decode_video(source, w, h, fps, palette, invert, mode, edge,
+                                      cache_dir=cache_dir)
             except ValueError as error:
                 raise ValueError(f"{prefix}: {error}") from error
         result.append(AnimatedPanel(x - 1, y - 1, w, h, fps, frames))
@@ -915,7 +1029,8 @@ def main() -> None:
                           if args.demo_panel else decode_video(args.video, args.panel_width,
                                                                args.panel_height, args.fps,
                                                                palette, args.invert_video,
-                                                               args.video_style, args.block_edge))
+                                                               args.video_style, args.block_edge,
+                                                               cache_dir=default_video_cache_dir()))
             except ValueError as error:
                 parser.error(str(error))
             panels.append(AnimatedPanel(args.panel_col - 1, args.panel_row - 1,

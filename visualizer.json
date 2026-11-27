@@ -2,10 +2,15 @@
   "ascii_file": "screens.txt",
   "columns": 120,
   "wheel_lines": 3,
+  "video_cache": {
+    "enabled": true,
+    "directory": ".visualizer-cache"
+  },
   "effects": {
     "default_mode": "splitflap",
     "fps": 15,
     "show_mode": true,
+    "rotate_fade_in_fraction": 0.0,
     "rotate_restore_fraction": 0.5,
     "durations": {
       "highlight": 0.65,
