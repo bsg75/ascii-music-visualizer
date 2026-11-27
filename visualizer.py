@@ -3,7 +3,8 @@
 
 Designed for cool-retro-term on KDE/Wayland. All drawing stays inside the
 terminal, so its CRT effects apply equally to static art and animated panels.
-Only the Python standard library is required; FFmpeg is used for video input.
+Only the Python standard library is required; FFmpeg is used for video input,
+and mpv for optional synchronized audio playback ("audio" in JSON).
 
 Usage:
     python3 visualizer.py --demo
@@ -23,7 +24,8 @@ Controls:
     Page Up / Page Down             Scroll one screen
     Home / End / g / G              Beginning / end
     r                               Reload the source file
-    Space                           Pause / resume the animation
+    Space                           Pause / resume animation and, if enabled,
+                                    the audio master clock
     q                               Quit
 
 The program uses the *alternate screen* and its own scroll position.  It does
@@ -45,6 +47,7 @@ import random
 import re
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -724,6 +727,177 @@ def configured_video_cache(data: dict, config_path: Path) -> Path | None:
     return (path if path.is_absolute() else config_path.parent / path).resolve()
 
 
+@dataclass(frozen=True)
+class AudioConfig:
+    file: Path
+    volume: int = 80
+    countdown: int = 3
+    offset_ms: float = 0.0
+
+
+def configured_audio(data: dict, config_path: Path | None) -> AudioConfig | None:
+    """Read optional mpv playback settings (paths relative to JSON)."""
+    section = data.get("audio", {})
+    if not isinstance(section, dict):
+        raise ValueError("'audio' muss ein JSON-Objekt sein")
+    enabled = section.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("'audio.enabled' muss true oder false sein")
+    if not enabled:
+        return None
+    filename = section.get("file")
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("'audio.file' muss eine Audiodatei angeben")
+    volume = section.get("volume", 80)
+    if type(volume) is not int or not 0 <= volume <= 100:
+        raise ValueError("'audio.volume' muss zwischen 0 und 100 liegen")
+    countdown = section.get("countdown", 3)
+    if type(countdown) is not int or not 0 <= countdown <= 30:
+        raise ValueError("'audio.countdown' muss zwischen 0 und 30 liegen")
+    offset = section.get("offset_ms", 0)
+    if type(offset) not in (int, float) or not math.isfinite(offset):
+        raise ValueError("'audio.offset_ms' muss eine endliche Millisekundenzahl sein")
+    source = Path(filename).expanduser()
+    if not source.is_absolute():
+        source = (config_path.parent if config_path is not None else Path.cwd()) / source
+    source = source.resolve()
+    if not source.is_file():
+        raise ValueError(f"Audiodatei nicht gefunden: {source}")
+    return AudioConfig(source, volume, countdown, float(offset))
+
+
+class MpvAudioPlayer:
+    """Prepared, paused audio playback with mpv's position as master clock.
+
+    Communicates through mpv JSON IPC, never its terminal output. The socket is
+    private to this invocation and the child is terminated when we exit.
+    """
+
+    def __init__(self, config: AudioConfig):
+        if shutil.which("mpv") is None:
+            raise ValueError("mpv fehlt. Unter Arch: sudo pacman -S mpv")
+        self.config = config
+        self.temporary = tempfile.TemporaryDirectory(prefix="visualizer-mpv-")
+        self.process: subprocess.Popen | None = None
+        self.connection: socket.socket | None = None
+        self.inbox = bytearray()
+        self.request_id = 0
+        self.paused = True
+        self.last_position = 0.0
+        try:
+            self._start()
+        except Exception:
+            self.close()
+            raise
+
+    def _start(self) -> None:
+        socket_path = str(Path(self.temporary.name) / "ipc.sock")
+        command = [
+            "mpv", "--no-config", "--no-video", "--force-window=no",
+            "--terminal=no", "--input-terminal=no", "--pause", "--idle=yes",
+            f"--volume={self.config.volume}", f"--input-ipc-server={socket_path}",
+            str(self.config.file),
+        ]
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, start_new_session=True,
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                detail = self.process.stderr.read().decode("utf-8", "replace").strip()
+                raise ValueError(f"mpv konnte Audio nicht starten: {detail}")
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                client.connect(socket_path)
+            except (FileNotFoundError, ConnectionRefusedError, OSError):
+                client.close()
+                time.sleep(0.05)
+            else:
+                self.connection = client
+                break
+        if self.connection is None:
+            raise ValueError("mpv-IPC ist nicht erreichbar (Timeout)")
+
+        # Wait for the media to be opened before entering the live timeline.
+        while time.monotonic() < deadline:
+            try:
+                response = self._request(["get_property", "time-pos"], timeout=0.5)
+            except TimeoutError:
+                continue
+            position = response.get("data")
+            if response.get("error") == "success" and type(position) in (int, float):
+                self.last_position = max(0.0, float(position))
+                return
+            time.sleep(0.05)
+        raise ValueError("mpv hat die Audiodatei nicht rechtzeitig geladen")
+
+    def _request(self, command: list, timeout: float = 0.3) -> dict:
+        connection = self.connection
+        if connection is None:
+            raise RuntimeError("mpv-IPC nicht verbunden")
+        self.request_id += 1
+        identifier = self.request_id
+        message = json.dumps({"command": command, "request_id": identifier}) + "\n"
+        connection.sendall(message.encode("utf-8"))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            while b"\n" in self.inbox:
+                line, _, remaining = self.inbox.partition(b"\n")
+                self.inbox = bytearray(remaining)
+                try:
+                    response = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(response, dict) and response.get("request_id") == identifier:
+                    return response
+            readable, _, _ = select.select([connection], [], [], max(0, deadline - time.monotonic()))
+            if not readable:
+                break
+            received = connection.recv(65536)
+            if not received:
+                raise RuntimeError("mpv hat die Steuerverbindung beendet")
+            self.inbox.extend(received)
+        raise TimeoutError("mpv hat nicht rechtzeitig auf eine Steueranfrage geantwortet")
+
+    def set_paused(self, paused: bool) -> None:
+        response = self._request(["set_property", "pause", paused], timeout=1.0)
+        if response.get("error") != "success":
+            raise RuntimeError(f"mpv konnte Pause nicht umschalten: {response.get('error')}")
+        self.paused = paused
+
+    def position(self) -> float:
+        if self.process is None or self.process.poll() is not None:
+            raise RuntimeError("mpv wurde unerwartet beendet")
+        response = self._request(["get_property", "time-pos"])
+        value = response.get("data")
+        if response.get("error") == "success" and type(value) in (int, float):
+            self.last_position = max(0.0, float(value))
+        # At EOF with --idle=yes time-pos becomes unavailable. Freeze then.
+        return self.last_position
+
+    def close(self) -> None:
+        if self.connection is not None:
+            try:
+                self._request(["quit"], timeout=0.2)
+            except (OSError, RuntimeError, TimeoutError):
+                pass
+            self.connection.close()
+            self.connection = None
+        if self.process is not None:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+            if self.process.stderr is not None:
+                self.process.stderr.close()
+            self.process = None
+        self.temporary.cleanup()
+
+
 def configured_panels(data: dict, config_path: Path, columns: int) -> list[AnimatedPanel]:
     """Build independently animated panels from a JSON configuration."""
     result: list[AnimatedPanel] = []
@@ -978,13 +1152,16 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
     return events
 
 
-def run(view: ScrollView, source: Path | None) -> None:
+def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None = None) -> None:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise SystemExit("Bitte direkt in cool-retro-term ausfuehren (TTY erforderlich).")
 
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     old_mode = termios.tcgetattr(stdin_fd)
+    # Videos are already decoded. Prepare audio *paused* before changing the
+    # terminal screen, so slow media loading cannot affect song synchronization.
+    audio = MpvAudioPlayer(audio_config) if audio_config is not None else None
     input_buffer = bytearray()
     clock_started = time.monotonic()
     frozen_at: float | None = None
@@ -1000,6 +1177,8 @@ def run(view: ScrollView, source: Path | None) -> None:
         return col, row
 
     def animation_time() -> float:
+        if audio is not None:
+            return max(0.0, audio.position() + audio.config.offset_ms / 1000.0)
         return frozen_at if frozen_at is not None else time.monotonic() - clock_started
 
     try:
@@ -1009,7 +1188,20 @@ def run(view: ScrollView, source: Path | None) -> None:
             ESC + "[?1049h" + ESC + "[?25l" + ESC + "[?7l"
             + ESC + "[?1006h" + ESC + "[?1000h" + ESC + "[?1002h"
         ).encode())
-        view.refresh(force=True, elapsed=animation_time())
+        view.refresh(force=True, elapsed=-1.0 if audio is not None else animation_time())
+
+        if audio is not None:
+            # Count down only after media initialization and first terminal paint.
+            # The first recorded seconds can be trimmed in Kdenlive if desired.
+            for remaining in range(audio.config.countdown, 0, -1):
+                start = time.monotonic()
+                label = f" AUDIO START IN {remaining} "
+                column = max(1, (view.columns - len(label)) // 2 + 1)
+                os.write(stdout_fd, f"{ESC}[1;{column}H{ESC}[1;7m{label}{ESC}[0m".encode())
+                time.sleep(max(0.0, 1.0 - (time.monotonic() - start)))
+            view.refresh(force=True, elapsed=-1.0)
+            audio.set_paused(False)
+            view.refresh(elapsed=animation_time())
 
         while True:
             # Polling also detects terminal resizes without signal handlers.
@@ -1042,7 +1234,9 @@ def run(view: ScrollView, source: Path | None) -> None:
                     except OSError:
                         pass  # Keep the last successfully loaded version.
                 elif command == "pause":
-                    if frozen_at is None:
+                    if audio is not None:
+                        audio.set_paused(not audio.paused)
+                    elif frozen_at is None:
                         frozen_at = time.monotonic() - clock_started
                     else:
                         clock_started = time.monotonic() - frozen_at
@@ -1080,11 +1274,17 @@ def run(view: ScrollView, source: Path | None) -> None:
             view.refresh(elapsed=animation_time())
     finally:
         # Always restore mouse handling and the original terminal screen.
-        os.write(stdout_fd, (
-            ESC + "[?1002l" + ESC + "[?1000l" + ESC + "[?1006l" + ESC + "[?7h"
-            + ESC + "[?25h" + ESC + "[0m" + ESC + "[?1049l"
-        ).encode())
-        termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_mode)
+        try:
+            os.write(stdout_fd, (
+                ESC + "[?1002l" + ESC + "[?1000l" + ESC + "[?1006l" + ESC + "[?7h"
+                + ESC + "[?25h" + ESC + "[0m" + ESC + "[?1049l"
+            ).encode())
+        finally:
+            try:
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_mode)
+            finally:
+                if audio is not None:
+                    audio.close()
 
 
 def main() -> None:
@@ -1181,6 +1381,11 @@ def main() -> None:
     except ValueError as error:
         parser.error(str(error))
 
+    try:
+        audio_config = configured_audio(config or {}, args.config)
+    except ValueError as error:
+        parser.error(str(error))
+
     widest = max(map(display_width, lines), default=0)
     terminal_width = os.get_terminal_size(sys.stdout.fileno()).columns if sys.stdout.isatty() else 0
     if terminal_width and widest > min(args.columns, terminal_width):
@@ -1191,9 +1396,11 @@ def main() -> None:
         )
     try:
         run(ScrollView(lines, args.columns, args.wheel_lines, panels, effects),
-            None if args.demo else args.file)
+            None if args.demo else args.file, audio_config)
     except KeyboardInterrupt:
         pass
+    except (ValueError, RuntimeError, TimeoutError, OSError) as error:
+        parser.exit(1, f"Visualizer/Audioplayer: {error}\n")
 
 
 if __name__ == "__main__":

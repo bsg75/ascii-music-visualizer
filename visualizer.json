@@ -2,6 +2,13 @@
   "ascii_file": "screens.txt",
   "columns": 120,
   "wheel_lines": 3,
+  "audio": {
+    "enabled": false,
+    "file": "Resonant Drops.wav",
+    "volume": 80,
+    "countdown": 3,
+    "offset_ms": 0
+  },
   "video_cache": {
     "enabled": true,
     "directory": ".visualizer-cache"
