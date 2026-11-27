@@ -12,6 +12,16 @@
     "show_mode": true,
     "rotate_fade_in_fraction": 0.0,
     "rotate_restore_fraction": 0.5,
+    "hotkeys": {
+      "F5": {"mode": "highlight", "target": "screen"},
+      "F6": {"mode": "rotate", "target": "screen"},
+      "F7": {"mode": "splitflap", "target": "screen"},
+      "F8": {"mode": "corruption", "target": "screen"},
+      "F9": {"mode": "rotate", "target": "random", "w": [12, 36], "h": [2, 8]},
+      "F10": {"mode": "splitflap", "target": "random", "w": [12, 36], "h": [2, 8]},
+      "F11": {"mode": "corruption", "target": "random", "w": [12, 36], "h": [2, 8]},
+      "F12": {"mode": "highlight", "target": "random", "w": [12, 36], "h": [2, 8]}
+    },
     "durations": {
       "highlight": 0.65,
       "rotate": 1.0,

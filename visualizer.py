@@ -19,6 +19,7 @@ Controls:
     Left click / drag                 Glitch word / rectangular selection
     Right click / m                   Switch glitch effect
     F1 / F2 / F3 / F4                  Highlight / Rotate / Splitflap / Corruption
+    F5 ... F12                         Configured full-screen / random glitches
     Page Up / Page Down             Scroll one screen
     Home / End / g / G              Beginning / end
     r                               Reload the source file
@@ -40,6 +41,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import select
 import shutil
@@ -64,6 +66,16 @@ FX_DEFAULT_DURATIONS = {
     "rotate": 1.0,
     "splitflap": 2.0,
     "corruption": 1.5,
+}
+FX_HOTKEY_DEFAULTS = {
+    "F5": {"mode": "highlight", "target": "screen"},
+    "F6": {"mode": "rotate", "target": "screen"},
+    "F7": {"mode": "splitflap", "target": "screen"},
+    "F8": {"mode": "corruption", "target": "screen"},
+    "F9": {"mode": "rotate", "target": "random", "w": [12, 36], "h": [2, 8]},
+    "F10": {"mode": "splitflap", "target": "random", "w": [12, 36], "h": [2, 8]},
+    "F11": {"mode": "corruption", "target": "random", "w": [12, 36], "h": [2, 8]},
+    "F12": {"mode": "highlight", "target": "random", "w": [12, 36], "h": [2, 8]},
 }
 FLAP_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -"
 GLITCH_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@%!?░▒▓█"
@@ -345,6 +357,19 @@ class Glitch:
         return self.start <= elapsed < self.start + self.duration
 
 
+@dataclass(frozen=True)
+class HotkeyAction:
+    """A prepared F5-F12 action, in viewport or document coordinates."""
+
+    mode: str
+    target: str
+    duration: float | None = None
+    w_range: tuple[int, int] = (12, 36)
+    h_range: tuple[int, int] = (2, 8)
+    count: int = 1
+    rect: tuple[int, int, int, int] | None = None
+
+
 def stable_noise(x: int, y: int, frame: int, salt: int = 0) -> int:
     """Deterministic flicker; no global RNG state or Python hash randomization."""
     n = ((x + 1) * 73856093) ^ ((y + 1) * 19349663) ^ ((frame + 1) * 83492791) ^ salt
@@ -359,6 +384,7 @@ class GlitchEngine:
         self, durations: dict[str, float], scripted: list[Glitch],
         initial_mode: str = "splitflap", fps: int = 15, show_mode: bool = True,
         rotate_restore_fraction: float = 0.5, rotate_fade_in_fraction: float = 0.0,
+        hotkeys: dict[str, HotkeyAction] | None = None,
     ):
         self.durations = durations
         self.scripted = scripted
@@ -368,6 +394,7 @@ class GlitchEngine:
         self.show_mode = show_mode
         self.rotate_restore_fraction = rotate_restore_fraction
         self.rotate_fade_in_fraction = rotate_fade_in_fraction
+        self.hotkeys = hotkeys or {}
         self.mode_changed_at = float("-inf")
         self.preview: tuple[int, int, int, int] | None = None
 
@@ -379,10 +406,46 @@ class GlitchEngine:
         self.mode_changed_at = elapsed
 
     def trigger(self, rect: tuple[int, int, int, int], elapsed: float) -> None:
+        self.trigger_effect(rect, elapsed, self.mode)
+
+    def trigger_effect(
+        self, rect: tuple[int, int, int, int], elapsed: float,
+        mode: str, duration: float | None = None,
+    ) -> None:
         x, y, w, h = rect
-        self.interactive.append(Glitch(x, y, w, h, elapsed, self.durations[self.mode], self.mode))
+        self.interactive.append(Glitch(x, y, w, h, elapsed,
+                                       self.durations[mode] if duration is None else duration,
+                                       mode))
         # Keep only current events so long recordings do not grow unbounded.
         self.interactive = [g for g in self.interactive if g.active(elapsed)]
+
+    def trigger_hotkey(
+        self, key: str, top: int, columns: int, rows: int, elapsed: float,
+        rng: random.Random | None = None,
+    ) -> list[tuple[int, int, int, int]]:
+        """Fire an action against the current viewport or a configured region."""
+        action = self.hotkeys.get(key)
+        if action is None or columns < 1 or rows < 1:
+            return []
+        rects: list[tuple[int, int, int, int]] = []
+        if action.target == "screen":
+            rects.append((0, top, columns, rows))
+        elif action.target == "rect":
+            assert action.rect is not None
+            rects.append(action.rect)
+        else:
+            generator = rng if rng is not None else random
+            for _ in range(action.count):
+                w = generator.randint(min(columns, action.w_range[0]),
+                                      min(columns, action.w_range[1]))
+                h = generator.randint(min(rows, action.h_range[0]),
+                                      min(rows, action.h_range[1]))
+                x = generator.randint(0, columns - w)
+                y = top + generator.randint(0, rows - h)
+                rects.append((x, y, w, h))
+        for rect in rects:
+            self.trigger_effect(rect, elapsed, action.mode, action.duration)
+        return rects
 
     def active(self, elapsed: float) -> list[Glitch]:
         self.interactive = [g for g in self.interactive if g.active(elapsed)]
@@ -501,6 +564,70 @@ def word_rectangle(lines: list[str], x: int, y: int, columns: int) -> tuple[int,
     return left, y, right - left, 1
 
 
+def hotkey_size_range(value: object, key: str, name: str) -> tuple[int, int]:
+    """Accept a fixed cell size or an inclusive [minimum, maximum] range."""
+    if type(value) is int and value > 0:
+        return value, value
+    if (isinstance(value, list) and len(value) == 2
+            and all(type(number) is int and number > 0 for number in value)
+            and value[0] <= value[1]):
+        return value[0], value[1]
+    raise ValueError(f"Hotkey {key}: '{name}' muss positiv oder [min, max] sein")
+
+
+def configured_hotkeys(section: dict) -> dict[str, HotkeyAction]:
+    """Merge optional per-key JSON overrides with the eight built-in actions."""
+    overrides = section.get("hotkeys", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("'effects.hotkeys' muss ein JSON-Objekt sein")
+    for key in overrides:
+        if key not in FX_HOTKEY_DEFAULTS:
+            raise ValueError(f"Unbekannter Hotkey '{key}' (erlaubt: F5 bis F12)")
+    actions: dict[str, HotkeyAction] = {}
+    for key, defaults in FX_HOTKEY_DEFAULTS.items():
+        override = overrides.get(key, {})
+        if override is None or override is False:
+            continue
+        if not isinstance(override, dict):
+            raise ValueError(f"Hotkey {key}: JSON-Objekt oder null erwartet")
+        if not isinstance(override.get("enabled", True), bool):
+            raise ValueError(f"Hotkey {key}: 'enabled' muss true oder false sein")
+        if not override.get("enabled", True):
+            continue
+        spec = {**defaults, **override}
+        mode = spec.get("mode")
+        if mode not in FX_MODES:
+            raise ValueError(f"Hotkey {key}: unbekannter Effekt '{mode}'")
+        target = spec.get("target")
+        if target not in ("screen", "random", "rect"):
+            raise ValueError(f"Hotkey {key}: 'target' muss screen, random oder rect sein")
+        duration = spec.get("duration")
+        if duration is not None and (type(duration) not in (int, float)
+                                     or not math.isfinite(duration) or duration <= 0):
+            raise ValueError(f"Hotkey {key}: 'duration' muss eine positive Sekundenzahl sein")
+        count = spec.get("count", 1)
+        if type(count) is not int or not 1 <= count <= 16:
+            raise ValueError(f"Hotkey {key}: 'count' muss zwischen 1 und 16 liegen")
+        if target != "random" and count != 1:
+            raise ValueError(f"Hotkey {key}: 'count' gilt nur fuer random")
+        width_range, height_range = (12, 36), (2, 8)
+        rect = None
+        if target == "random":
+            width_range = hotkey_size_range(spec.get("w", [12, 36]), key, "w")
+            height_range = hotkey_size_range(spec.get("h", [2, 8]), key, "h")
+        elif target == "rect":
+            numeric = {}
+            for name in ("x", "y", "w", "h"):
+                value = spec.get(name)
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"Hotkey {key}: '{name}' muss positiv ganzzahlig sein")
+                numeric[name] = value
+            rect = (numeric["x"] - 1, numeric["y"] - 1, numeric["w"], numeric["h"])
+        actions[key] = HotkeyAction(mode, target, float(duration) if duration is not None else None,
+                                    width_range, height_range, count, rect)
+    return actions
+
+
 def configured_effects(data: dict) -> GlitchEngine:
     section = data.get("effects", {})
     if not isinstance(section, dict):
@@ -561,7 +688,8 @@ def configured_effects(data: dict) -> GlitchEngine:
         events.append(Glitch(numeric["x"] - 1, numeric["y"] - 1, numeric["w"], numeric["h"],
                              float(at), float(duration), mode))
     return GlitchEngine(durations, events, initial, fps, show_mode,
-                        float(restore_fraction), float(fade_in_fraction))
+                        float(restore_fraction), float(fade_in_fraction),
+                        configured_hotkeys(section))
 
 
 def load_config(path: Path) -> dict:
@@ -796,6 +924,14 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
                     (b"12", b"~"): ("fx_key", 1),
                     (b"13", b"~"): ("fx_key", 2),
                     (b"14", b"~"): ("fx_key", 3),
+                    (b"15", b"~"): ("hotkey", 5),
+                    (b"17", b"~"): ("hotkey", 6),
+                    (b"18", b"~"): ("hotkey", 7),
+                    (b"19", b"~"): ("hotkey", 8),
+                    (b"20", b"~"): ("hotkey", 9),
+                    (b"21", b"~"): ("hotkey", 10),
+                    (b"23", b"~"): ("hotkey", 11),
+                    (b"24", b"~"): ("hotkey", 12),
                     (b"5", b"~"): ("page", -1),
                     (b"6", b"~"): ("page", 1),
                     (b"", b"H"): ("home", 0),
@@ -917,6 +1053,10 @@ def run(view: ScrollView, source: Path | None) -> None:
                 elif command == "fx_key" and isinstance(amount, int):
                     if view.effects is not None:
                         view.effects.set_mode(FX_MODES[amount], animation_time())
+                elif command == "hotkey" and isinstance(amount, int):
+                    if view.effects is not None:
+                        view.effects.trigger_hotkey(f"F{amount}", view.top,
+                                                    view.columns, view.rows, animation_time())
                 elif command == "left_down" and isinstance(amount, tuple):
                     if view.effects is not None:
                         drag_anchor = document_position(amount)
