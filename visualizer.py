@@ -31,6 +31,9 @@ Controls:
 The program uses the *alternate screen* and its own scroll position.  It does
 not change the terminal's ordinary scrollback.  Terminal input modes and the
 cursor are restored when it exits, including after Ctrl+C.
+
+JSON effects.events can also contain type="scroll": a timed sequence of
+small, optionally jittered mouse-wheel-like steps (positive delta_y = down).
 """
 
 from __future__ import annotations
@@ -361,6 +364,14 @@ class Glitch:
 
 
 @dataclass(frozen=True)
+class ScrollStep:
+    """One scheduled relative scroll step, on the same clock as the effects."""
+
+    at: float
+    delta_y: int
+
+
+@dataclass(frozen=True)
 class HotkeyAction:
     """A prepared F5-F12 action, in viewport or document coordinates."""
 
@@ -673,6 +684,11 @@ def configured_effects(data: dict) -> GlitchEngine:
             raise ValueError(f"Effekt-Ereignis {index}: 'enabled' muss boolesch sein")
         if not item.get("enabled", True):
             continue
+        event_type = item.get("type", "glitch")
+        if event_type not in ("glitch", "scroll"):
+            raise ValueError(f"Effekt-Ereignis {index}: unbekannter Typ '{event_type}'")
+        if event_type == "scroll":
+            continue
         mode = item.get("mode", initial)
         if mode not in FX_MODES:
             raise ValueError(f"Effekt-Ereignis {index}: unbekannter Modus {mode}")
@@ -693,6 +709,65 @@ def configured_effects(data: dict) -> GlitchEngine:
     return GlitchEngine(durations, events, initial, fps, show_mode,
                         float(restore_fraction), float(fade_in_fraction),
                         configured_hotkeys(section))
+
+
+def configured_scroll_steps(data: dict) -> tuple[ScrollStep, ...]:
+    """Precompute deterministic, human-ish scroll timing for repeatable takes.
+
+    Events use the same audio/animation clock as scripted glitches. The optional
+    jitter changes individual step times but never the nominal beat position.
+    """
+    section = data.get("effects", {})
+    if not isinstance(section, dict):
+        raise ValueError("'effects' muss ein JSON-Objekt sein")
+    raw_events = section.get("events", [])
+    if not isinstance(raw_events, list):
+        raise ValueError("'effects.events' muss eine Liste sein")
+    steps: list[ScrollStep] = []
+    for index, item in enumerate(raw_events, start=1):
+        if not isinstance(item, dict) or item.get("type") != "scroll":
+            continue  # Glitches are parsed by configured_effects().
+        if not isinstance(item.get("enabled", True), bool):
+            raise ValueError(f"Scroll-Ereignis {index}: 'enabled' muss boolesch sein")
+        if not item.get("enabled", True):
+            continue
+        at = item.get("at")
+        duration = item.get("duration")
+        frequency = item.get("frequency_hz")
+        delta = item.get("delta_y")
+        jitter = item.get("jitter", 0.0)
+        delta_jitter = item.get("delta_jitter", 0)
+        if type(at) not in (int, float) or not math.isfinite(at) or at < 0:
+            raise ValueError(f"Scroll-Ereignis {index}: 'at' muss >= 0 sein")
+        if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+            raise ValueError(f"Scroll-Ereignis {index}: 'duration' muss positiv sein")
+        if (type(frequency) not in (int, float) or not math.isfinite(frequency)
+                or not 0 < frequency <= 60):
+            raise ValueError(f"Scroll-Ereignis {index}: 'frequency_hz' muss > 0 und <= 60 sein")
+        if type(delta) is not int or delta == 0:
+            raise ValueError(f"Scroll-Ereignis {index}: 'delta_y' muss ganzzahlig und != 0 sein")
+        if (type(jitter) not in (int, float) or not math.isfinite(jitter)
+                or not 0 <= jitter <= 0.45):
+            raise ValueError(f"Scroll-Ereignis {index}: 'jitter' muss zwischen 0 und 0.45 liegen")
+        if type(delta_jitter) is not int or not 0 <= delta_jitter <= 20:
+            raise ValueError(f"Scroll-Ereignis {index}: 'delta_jitter' muss 0 bis 20 sein")
+        total_steps = duration * frequency
+        if not math.isfinite(total_steps) or total_steps > 200000:
+            raise ValueError(f"Scroll-Ereignis {index}: zu viele Schritte (> 200000)")
+        count = math.ceil(total_steps)
+
+        # A local fixed seed gives repeatable "human" variation even across
+        # restarts, without perturbing the random selection of live glitches.
+        rng = random.Random(0x5C7011 ^ index)
+        direction = 1 if delta > 0 else -1
+        for tick in range(count):
+            nominal = tick / frequency
+            perturbation = rng.uniform(-jitter, jitter) / frequency if tick else 0.0
+            relative_time = nominal + perturbation
+            magnitude = max(1, abs(delta) + rng.randint(-delta_jitter, delta_jitter))
+            if relative_time < duration:
+                steps.append(ScrollStep(float(at + relative_time), direction * magnitude))
+    return tuple(sorted(steps, key=lambda step: step.at))
 
 
 def load_config(path: Path) -> dict:
@@ -962,12 +1037,15 @@ class ScrollView:
         self, lines: list[str], maximum_columns: int, wheel_lines: int,
         panels: list[AnimatedPanel] | None = None,
         effects: GlitchEngine | None = None,
+        scroll_steps: tuple[ScrollStep, ...] = (),
     ):
         self.lines = lines
         self.maximum_columns = maximum_columns
         self.wheel_lines = wheel_lines
         self.panels = panels or []
         self.effects = effects
+        self.scroll_steps = scroll_steps
+        self.next_scroll_step = 0
         self.top = 0
         self.columns = 0
         self.rows = 0
@@ -990,6 +1068,13 @@ class ScrollView:
         self.top = new_top
         return True
 
+    def advance_scripted_scroll(self, elapsed: float) -> None:
+        """Apply each due step exactly once, even when frames are dropped."""
+        while (self.next_scroll_step < len(self.scroll_steps)
+               and self.scroll_steps[self.next_scroll_step].at <= elapsed):
+            self.scroll(self.scroll_steps[self.next_scroll_step].delta_y)
+            self.next_scroll_step += 1
+
     def refresh(self, force: bool = False, elapsed: float = 0.0) -> None:
         size = os.get_terminal_size(sys.stdout.fileno())
         columns = max(1, min(size.columns, self.maximum_columns))
@@ -1000,6 +1085,8 @@ class ScrollView:
             self.top = min(self.top, self.last_top)
             self.previous = []
             force = True
+
+        self.advance_scripted_scroll(elapsed)
 
         active = [(panel, panel.frame_at(elapsed)) for panel in self.panels
                   if panel.row < self.top + rows and panel.row + panel.height > self.top]
@@ -1378,6 +1465,7 @@ def main() -> None:
 
     try:
         effects = configured_effects(config or {})
+        scroll_steps = configured_scroll_steps(config or {})
     except ValueError as error:
         parser.error(str(error))
 
@@ -1395,7 +1483,7 @@ def main() -> None:
             file=sys.stderr,
         )
     try:
-        run(ScrollView(lines, args.columns, args.wheel_lines, panels, effects),
+        run(ScrollView(lines, args.columns, args.wheel_lines, panels, effects, scroll_steps),
             None if args.demo else args.file, audio_config)
     except KeyboardInterrupt:
         pass
