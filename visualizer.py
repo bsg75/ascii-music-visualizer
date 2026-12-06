@@ -37,6 +37,8 @@ JSON effects.events can also contain type="scroll": a timed sequence of
 small, optionally jittered mouse-wheel-like steps (positive delta_y = down).
 Use --start-at SECONDS (or JSON start_at) to rehearse a later passage.
 Earlier scripted scroll steps are replayed; manual scrolling cannot be reconstructed.
+The first terminal row shows the song position as an overlay (disable with JSON
+"clock": false). The overlay does not add a row to the ASCII canvas.
 """
 
 from __future__ import annotations
@@ -89,6 +91,27 @@ FX_HOTKEY_DEFAULTS = {
 FLAP_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -"
 GLITCH_GLYPHS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@%!?░▒▓█"
 VIDEO_CACHE_FORMAT = 1
+
+
+class SongClock:
+    """Format the shared audio/video timeline for an in-terminal status overlay."""
+
+    @staticmethod
+    def time_label(seconds: float) -> str:
+        ticks = max(0, int(seconds * 100))
+        secs, centiseconds = divmod(ticks, 100)
+        return f"{secs}.{centiseconds:02d}"
+
+
+    @classmethod
+    def label(cls, seconds: float, *, audio: bool, paused: bool = False,
+              ready: bool = False) -> str:
+        prefix = "AUDIO" if audio else "TIME"
+        if ready:
+            prefix += " READY"
+        elif paused:
+            prefix += " PAUSED"
+        return f"{prefix} {cls.time_label(seconds)}"
 
 
 def character_width(character: str) -> int:
@@ -1113,7 +1136,8 @@ class ScrollView:
         self.advance_scripted_scroll(elapsed)
         self.previous = []
 
-    def refresh(self, force: bool = False, elapsed: float = 0.0) -> None:
+    def refresh(self, force: bool = False, elapsed: float = 0.0,
+                clock_label: str | None = None) -> None:
         size = os.get_terminal_size(sys.stdout.fileno())
         columns = max(1, min(size.columns, self.maximum_columns))
         rows = max(1, size.lines)
@@ -1143,7 +1167,8 @@ class ScrollView:
                            and self.effects.preview[1] <= world_row
                            < self.effects.preview[1] + self.effects.preview[3])
             has_hud = hud_active and screen_row == 0
-            if not (overlays or has_effect or has_preview or has_hud):
+            has_clock = bool(clock_label) and screen_row == 0
+            if not (overlays or has_effect or has_preview or has_hud or has_clock):
                 view.append(fit_line(line, columns))
                 continue
 
@@ -1163,6 +1188,15 @@ class ScrollView:
                     for column, character in enumerate(label[:columns - start], start):
                         cells[column] = character
                         styles[column] = "\x1b[1;7m"
+            if has_clock:
+                # Same first-row overlay as the old "AUDIO START" countdown.
+                # Render in the normal diffed frame so redraws and scrolling
+                # cannot erase the clock. Do not insert a new document row.
+                clock_text = f" {clock_label} "[:columns]
+                first_col = max(0, (columns - len(clock_text)) // 2)
+                for column, character in enumerate(clock_text, first_col):
+                    cells[column] = character
+                    styles[column] = "\x1b[1;7m"
             view.append(styled_cells(cells, styles))
 
         output = [ESC + "[2J"] if force else []
@@ -1278,7 +1312,7 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
 
 
 def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None = None,
-        start_at: float = 0.0) -> None:
+        start_at: float = 0.0, clock: bool = True) -> None:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise SystemExit("Bitte direkt in cool-retro-term ausfuehren (TTY erforderlich).")
 
@@ -1307,6 +1341,13 @@ def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None 
     frame_timeout = min(0.15, 0.5 / maximum_fps)
     drag_anchor: tuple[int, int] | None = None
     drag_current: tuple[int, int] | None = None
+    def refresh_at_song_time(*, force: bool = False) -> None:
+        # Read mpv's master clock only once for both the overlay and picture.
+        elapsed = animation_time()
+        label = (SongClock.label(elapsed, audio=audio is not None,
+                                 paused=audio.paused if audio is not None else frozen_at is not None)
+                 if clock else None)
+        view.refresh(force=force, elapsed=elapsed, clock_label=label)
 
     def document_position(pos: tuple[int, int]) -> tuple[int, int]:
         col = max(0, min(pos[0], view.columns - 1))
@@ -1325,26 +1366,29 @@ def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None 
             ESC + "[?1049h" + ESC + "[?25l" + ESC + "[?7l"
             + ESC + "[?1006h" + ESC + "[?1000h" + ESC + "[?1002h"
         ).encode())
-        view.refresh(force=True, elapsed=-1.0 if audio is not None else animation_time())
+        view.refresh(force=True, elapsed=-1.0 if audio is not None else animation_time(),
+                     clock_label=(SongClock.label(start_at, audio=audio is not None,
+                                                  ready=audio is not None)
+                                  if clock else None))
 
         if audio is not None:
             # Count down only after media initialization and first terminal paint.
             # The first recorded seconds can be trimmed in Kdenlive if desired.
             for remaining in range(audio.config.countdown, 0, -1):
                 start = time.monotonic()
-                label = f" AUDIO START IN {remaining} "
-                column = max(1, (view.columns - len(label)) // 2 + 1)
-                os.write(stdout_fd, f"{ESC}[1;{column}H{ESC}[1;7m{label}{ESC}[0m".encode())
+                view.refresh(elapsed=-1.0,
+                             clock_label=f"AUDIO START IN {remaining}")
                 time.sleep(max(0.0, 1.0 - (time.monotonic() - start)))
-            view.refresh(force=True, elapsed=-1.0)
+            view.refresh(force=True, elapsed=-1.0,
+                         clock_label="AUDIO START" if clock else None)
             audio.set_paused(False)
-            view.refresh(elapsed=animation_time())
+            refresh_at_song_time()
 
         while True:
             # Polling also detects terminal resizes without signal handlers.
             readable, _, _ = select.select([stdin_fd], [], [], frame_timeout)
             if not readable:
-                view.refresh(elapsed=animation_time())
+                refresh_at_song_time()
                 continue
             chunk = os.read(stdin_fd, 4096)
             if not chunk:
@@ -1408,7 +1452,7 @@ def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None 
                         view.effects.trigger(target, animation_time())
                     drag_anchor = None
                     drag_current = None
-            view.refresh(elapsed=animation_time())
+            refresh_at_song_time()
     finally:
         # Always restore mouse handling and the original terminal screen.
         try:
@@ -1476,6 +1520,11 @@ def main() -> None:
     if type(start_at) not in (int, float) or not math.isfinite(start_at) or start_at < 0:
         parser.error("--start-at / 'start_at' muss eine endliche Sekundenzahl >= 0 sein")
     start_at = float(start_at)
+    # Retain the former 'title_clock' option as an alias, but the display now
+    # lives in the terminal's first row (cool-retro-term ignores OSC titles).
+    clock = (config or {}).get("clock", (config or {}).get("title_clock", True))
+    if not isinstance(clock, bool):
+        parser.error("'clock' muss true oder false sein")
 
     if args.columns < 1 or args.wheel_lines < 1:
         parser.error("--columns and --wheel-lines must be positive")
@@ -1544,7 +1593,7 @@ def main() -> None:
         )
     try:
         run(ScrollView(lines, args.columns, args.wheel_lines, panels, effects, scroll_steps),
-            None if args.demo else args.file, audio_config, start_at)
+            None if args.demo else args.file, audio_config, start_at, clock)
     except KeyboardInterrupt:
         pass
     except (ValueError, RuntimeError, TimeoutError, OSError) as error:
