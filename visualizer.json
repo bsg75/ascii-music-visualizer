@@ -2,12 +2,13 @@
   "ascii_file": "screens.txt",
   "columns": 120,
   "wheel_lines": 3,
+  "title_clock": true,
   "audio": {
-    "enabled": false,
-    "file": "Resonant Drops.wav",
+    "enabled": true,
+    "file": "media/Resonant Drops.wav",
     "volume": 80,
-    "countdown": 3,
-    "offset_ms": 0
+    "countdown": 1,
+    "offset_ms": -50
   },
   "video_cache": {
     "enabled": true,
@@ -17,7 +18,7 @@
     "default_mode": "splitflap",
     "fps": 15,
     "show_mode": true,
-    "rotate_fade_in_fraction": 0.0,
+    "rotate_fade_in_fraction": 0.1,
     "rotate_restore_fraction": 0.5,
     "hotkeys": {
       "F5": {"mode": "highlight", "target": "screen"},
@@ -31,29 +32,83 @@
     },
     "durations": {
       "highlight": 0.65,
-      "rotate": 1.0,
-      "splitflap": 2.0,
-      "corruption": 1.5
+      "rotate": 1.5,
+      "splitflap": 2.2,
+      "corruption": 2.2
     },
     "events": [
       {
         "enabled": true,
-        "at": 2.0,
-        "x": 12,
-        "y": 5,
-        "w": 28,
-        "h": 2,
-        "mode": "splitflap",
-        "duration": 2.3
+        "at": 0.0,
+        "target": "screen",
+        "mode": "rotate",
+        "duration": 4.3
       },
       {
-        "enabled": false,
-        "at": 10.0,
-        "x": 80,
-        "y": 25,
-        "w": 35,
-        "h": 11,
+        "enabled": true,
+        "at": 51.4,
+        "target": "screen",
+        "duration": 3.1,
         "mode": "corruption"
+      },
+      {
+        "enabled": true,
+        "at": 54.52,
+        "target": "screen", 
+        "duration": 3.3,
+        "mode": "rotate"
+      },
+      {
+        "enabled": true,
+        "at": 57.87,
+        "target": "screen",
+        "duration": 3.3,
+        "mode": "splitflap"
+      },
+      {
+        "type": "scroll",
+        "enabled": true,
+        "at": 64.28,
+        "duration": 1.4,
+        "frequency_hz": 7,
+        "delta_y": 3,
+        "jitter": 0.3,
+        "delta_jitter": 1
+      },
+      {
+        "type": "scroll",
+        "enabled": true,
+        "at": 71.28,
+        "duration": 1,
+        "distance": 30
+      },
+      {
+        "type": "scroll",
+        "enabled": true,
+        "at": 80.28,
+        "duration": 1,
+        "distance": 44
+      },      
+      {
+        "enabled": true,
+        "at": 86.10,
+        "target": "screen",        
+        "mode": "rotate",
+        "duration": 3.5
+      },      
+      {
+        "type": "scroll",
+        "enabled": true,
+        "at": 92.28,
+        "duration": 1,
+        "distance": 37
+      },
+      {
+        "type": "scroll",
+        "enabled": true,
+        "at": 122.0,
+        "duration": 1,
+        "distance": 42
       }
     ]
   },
@@ -61,44 +116,67 @@
     {
       "enabled": true,
       "demo": true,
-      "x": 8,
-      "y": 28,
-      "w": 18,
-      "h": 8,
-      "fps": 10,
-      "mode": "blocks"
-    },
-    {
-      "enabled": false,
-      "video": "videos/vu_right.mp4",
-      "x": 30,
-      "y": 28,
-      "w": 18,
-      "h": 8,
-      "fps": 10,
-      "mode": "blocks"
-    },
-    {
-      "enabled": false,
-      "video": "videos/fft.mp4",
-      "x": 53,
-      "y": 28,
-      "w": 18,
-      "h": 8,
-      "fps": 15,
-      "mode": "ascii",
-      "palette": " .:-=+*#%@"
-    },
-    {
-      "enabled": false,
-      "video": "videos/spectrogram.mp4",
-      "x": 80,
+      "x": 3,
       "y": 25,
-      "w": 35,
-      "h": 11,
-      "fps": 8,
+      "w": 20,
+      "h": 8,
+      "fps": 10,
+      "mode": "blocks"
+    },
+    {
+      "enabled": true,
+      "video": "videos/Lissajous.mp4",
+      "x": 74,
+      "y": 21,
+      "w": 44,
+      "h": 12,
+      "fps": 30,
+      "mode": "blocks"
+    },
+    {
+      "enabled": true,
+      "video": "videos/Lissajous2.mp4",
+      "x": 7,
+      "y": 152,
+      "w": 104,
+      "h": 25,
+      "fps": 30,
+      "mode": "blocks"
+    },
+    {
+      "enabled": true,
+      "video": "videos/VU.mp4",
+      "x": 26,
+      "y": 25,
+      "w": 20,
+      "h": 8,
+      "fps": 30,
       "mode": "blocks",
-      "block_edge": 70,
+      "invert": false,
+      "block_edge": 10
+    },
+    {
+      "enabled": true,
+      "video": "videos/FFT.mp4",
+      "x": 49,
+      "y": 25,
+      "w": 21,
+      "h": 8,
+      "fps": 30,
+      "mode": "blocks",
+      "block_edge": 10,
+      "invert": true
+    },
+    {
+      "enabled": true,
+      "video": "videos/moth.mp4",
+      "x": 1,
+      "y": 112,
+      "w": 120,
+      "h": 34,
+      "fps": 30,
+      "mode": "blocks",
+      "block_edge": 1,
       "invert": false
     }
   ]
