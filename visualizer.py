@@ -33,6 +33,8 @@ The program uses the *alternate screen* and its own scroll position.  It does
 not change the terminal's ordinary scrollback.  Terminal input modes and the
 cursor are restored when it exits, including after Ctrl+C.
 
+JSON glitch events support "target": "screen" for a whole-viewport effect,
+including after scrolling. Without target, x/y/w/h use document coordinates.
 JSON effects.events supports type="scroll" with only at, duration and distance:
 move an exact number of document rows with a gentle ease-in/ease-out.
 Positive distance scrolls down, negative scrolls up. The former frequency_hz /
@@ -392,6 +394,18 @@ class Glitch:
 
 
 @dataclass(frozen=True)
+class ScreenGlitch:
+    """Scheduled glitch covering the currently visible terminal viewport."""
+
+    start: float
+    duration: float
+    mode: str
+
+    def active(self, elapsed: float) -> bool:
+        return self.start <= elapsed < self.start + self.duration
+
+
+@dataclass(frozen=True)
 class ScrollStep:
     """One scheduled relative scroll step, on the same clock as the effects."""
 
@@ -427,9 +441,11 @@ class GlitchEngine:
         initial_mode: str = "splitflap", fps: int = 15, show_mode: bool = True,
         rotate_restore_fraction: float = 0.5, rotate_fade_in_fraction: float = 0.0,
         hotkeys: dict[str, HotkeyAction] | None = None,
+        scripted_screen: list[ScreenGlitch] | None = None,
     ):
         self.durations = durations
         self.scripted = scripted
+        self.scripted_screen = scripted_screen or []
         self.interactive: list[Glitch] = []
         self.mode = initial_mode
         self.fps = fps
@@ -489,9 +505,17 @@ class GlitchEngine:
             self.trigger_effect(rect, elapsed, action.mode, action.duration)
         return rects
 
-    def active(self, elapsed: float) -> list[Glitch]:
+    def active(self, elapsed: float, top: int = 0,
+               columns: int = 0, rows: int = 0) -> list[Glitch]:
         self.interactive = [g for g in self.interactive if g.active(elapsed)]
-        return [g for g in self.scripted if g.active(elapsed)] + self.interactive
+        # Screen-target events follow the *visible* viewport rather than
+        # document coordinates. This works even after --start-at or scrolling.
+        screen_events = [
+            Glitch(0, top, columns, rows, g.start, g.duration, g.mode)
+            for g in self.scripted_screen if g.active(elapsed)
+        ] if columns > 0 and rows > 0 else []
+        return ([g for g in self.scripted if g.active(elapsed)]
+                + screen_events + self.interactive)
 
     def paint_row(
         self, cells: list[str], styles: list[str], y: int,
@@ -705,6 +729,7 @@ def configured_effects(data: dict) -> GlitchEngine:
     if not isinstance(raw_events, list):
         raise ValueError("'effects.events' muss eine Liste sein")
     events = []
+    screen_events: list[ScreenGlitch] = []
     for index, item in enumerate(raw_events, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"Effekt-Ereignis {index} muss ein JSON-Objekt sein")
@@ -720,23 +745,31 @@ def configured_effects(data: dict) -> GlitchEngine:
         mode = item.get("mode", initial)
         if mode not in FX_MODES:
             raise ValueError(f"Effekt-Ereignis {index}: unbekannter Modus {mode}")
-        numeric = {}
-        for name in ("x", "y", "w", "h"):
-            value = item.get(name)
-            if type(value) is not int or value < 1:
-                raise ValueError(f"Effekt-Ereignis {index}: '{name}' muss positiv ganzzahlig sein")
-            numeric[name] = value
+        target = item.get("target", "document")
+        if target not in ("document", "screen"):
+            raise ValueError(f"Effekt-Ereignis {index}: 'target' muss 'document' oder 'screen' sein")
         at = item.get("at")
         duration = item.get("duration", durations[mode])
         if type(at) not in (int, float) or not math.isfinite(at) or at < 0:
             raise ValueError(f"Effekt-Ereignis {index}: 'at' muss eine Sekundenzahl ab 0 sein")
         if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
             raise ValueError(f"Effekt-Ereignis {index}: 'duration' muss positiv sein")
-        events.append(Glitch(numeric["x"] - 1, numeric["y"] - 1, numeric["w"], numeric["h"],
-                             float(at), float(duration), mode))
+        if target == "screen":
+            # The entire visible viewport; no fixed document x/y/w/h needed.
+            screen_events.append(ScreenGlitch(float(at), float(duration), mode))
+        else:
+            numeric = {}
+            for name in ("x", "y", "w", "h"):
+                value = item.get(name)
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"Effekt-Ereignis {index}: '{name}' muss positiv ganzzahlig sein")
+                numeric[name] = value
+            events.append(Glitch(numeric["x"] - 1, numeric["y"] - 1,
+                                 numeric["w"], numeric["h"],
+                                 float(at), float(duration), mode))
     return GlitchEngine(durations, events, initial, fps, show_mode,
                         float(restore_fraction), float(fade_in_fraction),
-                        configured_hotkeys(section))
+                        configured_hotkeys(section), screen_events)
 
 
 def exact_scroll_steps(at: float, duration: float, distance: int) -> list[ScrollStep]:
@@ -1190,7 +1223,8 @@ class ScrollView:
 
         active = [(panel, panel.frame_at(elapsed)) for panel in self.panels
                   if panel.row < self.top + rows and panel.row + panel.height > self.top]
-        active_effects = self.effects.active(elapsed) if self.effects is not None else []
+        active_effects = (self.effects.active(elapsed, self.top, columns, rows)
+                          if self.effects is not None else [])
         hud_active = (self.effects is not None and self.effects.show_mode
                       and 0 <= elapsed - self.effects.mode_changed_at < 1.3)
         view = []
