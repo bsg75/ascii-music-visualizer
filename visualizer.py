@@ -14,6 +14,7 @@ Usage:
     python3 visualizer.py screens.txt --video spectrum.mp4 \
         --panel-col 8 --panel-row 28 --panel-width 24 --panel-height 9 --fps 10
     python3 visualizer.py screens.txt --video spectrum.mp4 --video-style blocks
+    python3 visualizer.py --config visualizer.json --start-at 86
 
 Controls:
     Mouse wheel / Up / Down / j / k  Scroll
@@ -34,6 +35,8 @@ cursor are restored when it exits, including after Ctrl+C.
 
 JSON effects.events can also contain type="scroll": a timed sequence of
 small, optionally jittered mouse-wheel-like steps (positive delta_y = down).
+Use --start-at SECONDS (or JSON start_at) to rehearse a later passage.
+Earlier scripted scroll steps are replayed; manual scrolling cannot be reconstructed.
 """
 
 from __future__ import annotations
@@ -935,6 +938,29 @@ class MpvAudioPlayer:
             self.inbox.extend(received)
         raise TimeoutError("mpv hat nicht rechtzeitig auf eine Steueranfrage geantwortet")
 
+    def seek(self, seconds: float) -> None:
+        """Seek the prepared, still-paused player before the visual timeline starts."""
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Audio-Startposition muss eine Sekundenzahl >= 0 sein")
+        if seconds == 0:
+            return
+        response = self._request(["seek", seconds, "absolute+exact"], timeout=2.0)
+        if response.get("error") != "success":
+            raise RuntimeError(f"mpv konnte nicht zu {seconds:.3f}s springen: {response.get('error')}")
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            position_response = self._request(["get_property", "time-pos"], timeout=1.0)
+            status_response = self._request(["get_property", "seeking"], timeout=1.0)
+            position = position_response.get("data")
+            if (position_response.get("error") == "success"
+                    and type(position) in (int, float)
+                    and abs(float(position) - seconds) < 0.15
+                    and status_response.get("data") is False):
+                self.last_position = max(0.0, float(position))
+                return
+            time.sleep(0.03)
+        raise TimeoutError(f"mpv-Seeking zu {seconds:.3f}s nicht bestaetigt")
+
     def set_paused(self, paused: bool) -> None:
         response = self._request(["set_property", "pause", paused], timeout=1.0)
         if response.get("error") != "success":
@@ -1074,6 +1100,18 @@ class ScrollView:
                and self.scroll_steps[self.next_scroll_step].at <= elapsed):
             self.scroll(self.scroll_steps[self.next_scroll_step].delta_y)
             self.next_scroll_step += 1
+
+    def start_at(self, elapsed: float, terminal_rows: int) -> None:
+        """Reconstruct the scheduled viewport before starting a later passage.
+
+        Only scripted scroll steps can be replayed. Interactive mouse-wheel
+        movements from an earlier take are intentionally not reconstructed.
+        """
+        self.rows = max(1, terminal_rows)
+        self.top = 0
+        self.next_scroll_step = 0
+        self.advance_scripted_scroll(elapsed)
+        self.previous = []
 
     def refresh(self, force: bool = False, elapsed: float = 0.0) -> None:
         size = os.get_terminal_size(sys.stdout.fileno())
@@ -1239,7 +1277,8 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
     return events
 
 
-def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None = None) -> None:
+def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None = None,
+        start_at: float = 0.0) -> None:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise SystemExit("Bitte direkt in cool-retro-term ausfuehren (TTY erforderlich).")
 
@@ -1249,8 +1288,19 @@ def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None 
     # Videos are already decoded. Prepare audio *paused* before changing the
     # terminal screen, so slow media loading cannot affect song synchronization.
     audio = MpvAudioPlayer(audio_config) if audio_config is not None else None
+    try:
+        # The requested time is expressed in the *visual* timeline. Preserve
+        # audio.offset_ms by seeking the physical audio timeline accordingly.
+        if audio is not None and start_at > 0:
+            audio.seek(max(0.0, start_at - audio.config.offset_ms / 1000.0))
+    except Exception:
+        if audio is not None:
+            audio.close()
+        raise
+    # Replay prior scheduled scroll events before painting the first screen.
+    view.start_at(start_at, os.get_terminal_size(stdout_fd).lines)
     input_buffer = bytearray()
-    clock_started = time.monotonic()
+    clock_started = time.monotonic() - start_at
     frozen_at: float | None = None
     maximum_fps = max([panel.fps for panel in view.panels]
                       + ([view.effects.fps] if view.effects is not None else [1]))
@@ -1379,6 +1429,9 @@ def main() -> None:
     parser.add_argument("file", nargs="?", type=Path, help="UTF-8 text file with screens arranged vertically")
     parser.add_argument("--config", type=Path, help="JSON configuration for any number of video panels")
     parser.add_argument("--demo", action="store_true", help="Use 600 generated test lines")
+    parser.add_argument("--start-at", type=float, default=None, metavar="SECONDS",
+                        help="Start at this song/visual timeline time, e.g. 86 or 86.25; "
+                             "overrides JSON start_at")
     parser.add_argument("--columns", type=int, default=120, help="Maximum canvas width (default: 120 terminal cells)")
     parser.add_argument("--wheel-lines", type=int, default=3, help="Lines per wheel step (default: 3)")
     parser.add_argument("--video", type=Path, help="Video file for the animated ASCII panel (requires FFmpeg)")
@@ -1416,6 +1469,13 @@ def main() -> None:
             args.file = args.config.parent / config["ascii_file"]
         if args.video is not None or args.demo_panel:
             parser.error("Bei --config Panels in JSON festlegen; --video/--demo-panel nicht kombinieren")
+
+    start_at = args.start_at if args.start_at is not None else (
+        config.get("start_at", 0.0) if config is not None else 0.0
+    )
+    if type(start_at) not in (int, float) or not math.isfinite(start_at) or start_at < 0:
+        parser.error("--start-at / 'start_at' muss eine endliche Sekundenzahl >= 0 sein")
+    start_at = float(start_at)
 
     if args.columns < 1 or args.wheel_lines < 1:
         parser.error("--columns and --wheel-lines must be positive")
@@ -1484,7 +1544,7 @@ def main() -> None:
         )
     try:
         run(ScrollView(lines, args.columns, args.wheel_lines, panels, effects, scroll_steps),
-            None if args.demo else args.file, audio_config)
+            None if args.demo else args.file, audio_config, start_at)
     except KeyboardInterrupt:
         pass
     except (ValueError, RuntimeError, TimeoutError, OSError) as error:
