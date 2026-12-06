@@ -33,8 +33,10 @@ The program uses the *alternate screen* and its own scroll position.  It does
 not change the terminal's ordinary scrollback.  Terminal input modes and the
 cursor are restored when it exits, including after Ctrl+C.
 
-JSON effects.events can also contain type="scroll": a timed sequence of
-small, optionally jittered mouse-wheel-like steps (positive delta_y = down).
+JSON effects.events supports type="scroll" with only at, duration and distance:
+move an exact number of document rows with a gentle ease-in/ease-out.
+Positive distance scrolls down, negative scrolls up. The former frequency_hz /
+delta_y syntax is still accepted for existing projects.
 Use --start-at SECONDS (or JSON start_at) to rehearse a later passage.
 Earlier scripted scroll steps are replayed; manual scrolling cannot be reconstructed.
 The first terminal row shows the song position as an overlay (disable with JSON
@@ -98,10 +100,10 @@ class SongClock:
 
     @staticmethod
     def time_label(seconds: float) -> str:
-        ticks = max(0, int(seconds * 100))
+        # Centiseconds help while scripting events at e.g. 86.28 seconds.
+        ticks = max(0, int(max(0.0, seconds) * 100))
         secs, centiseconds = divmod(ticks, 100)
         return f"{secs}.{centiseconds:02d}"
-
 
     @classmethod
     def label(cls, seconds: float, *, audio: bool, paused: bool = False,
@@ -737,11 +739,37 @@ def configured_effects(data: dict) -> GlitchEngine:
                         configured_hotkeys(section))
 
 
-def configured_scroll_steps(data: dict) -> tuple[ScrollStep, ...]:
-    """Precompute deterministic, human-ish scroll timing for repeatable takes.
+def exact_scroll_steps(at: float, duration: float, distance: int) -> list[ScrollStep]:
+    """Distribute an *exact* signed row distance over a fixed duration.
 
-    Events use the same audio/animation clock as scripted glitches. The optional
-    jitter changes individual step times but never the nominal beat position.
+    Use a gentle ease-in/ease-out, with one small scroll impulse per ~3 rows.
+    Integer cumulative targets avoid rounding drift; the last step always
+    reaches precisely `distance`, regardless of dropped rendering frames.
+    """
+    direction = 1 if distance > 0 else -1
+    magnitude = abs(distance)
+    impulses = min(math.ceil(magnitude / 3), max(1, math.ceil(duration * 30)))
+    steps: list[ScrollStep] = []
+    previous = 0
+    for tick in range(1, impulses + 1):
+        fraction = tick / impulses
+        # Smoothstep (0, 0) to (1, 1): slow start, fast middle, slow end.
+        eased = fraction * fraction * (3 - 2 * fraction)
+        position = min(magnitude, math.floor(magnitude * eased + 0.5))
+        increment = position - previous
+        if increment:
+            # Schedule the final step at at+duration (and not a frame sooner).
+            steps.append(ScrollStep(at + duration * fraction, direction * increment))
+        previous = position
+    return steps
+
+
+def configured_scroll_steps(data: dict) -> tuple[ScrollStep, ...]:
+    """Compile scroll events into exact, deterministic time-stamped impulses.
+
+    Preferred format: {"type":"scroll", "at": 86, "duration": 1,
+                       "distance": 40}.
+    Legacy frequency_hz/delta_y events remain supported for old JSON files.
     """
     section = data.get("effects", {})
     if not isinstance(section, dict):
@@ -759,14 +787,27 @@ def configured_scroll_steps(data: dict) -> tuple[ScrollStep, ...]:
             continue
         at = item.get("at")
         duration = item.get("duration")
-        frequency = item.get("frequency_hz")
-        delta = item.get("delta_y")
-        jitter = item.get("jitter", 0.0)
-        delta_jitter = item.get("delta_jitter", 0)
         if type(at) not in (int, float) or not math.isfinite(at) or at < 0:
             raise ValueError(f"Scroll-Ereignis {index}: 'at' muss >= 0 sein")
         if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
             raise ValueError(f"Scroll-Ereignis {index}: 'duration' muss positiv sein")
+
+        if "distance" in item:
+            legacy_fields = {"frequency_hz", "delta_y", "jitter", "delta_jitter"} & item.keys()
+            if legacy_fields:
+                raise ValueError(f"Scroll-Ereignis {index}: 'distance' nicht mit alten "
+                                 f"Parametern kombinieren: {', '.join(sorted(legacy_fields))}")
+            distance = item["distance"]
+            if type(distance) is not int or distance == 0:
+                raise ValueError(f"Scroll-Ereignis {index}: 'distance' muss ganzzahlig und != 0 sein")
+            steps.extend(exact_scroll_steps(float(at), float(duration), distance))
+            continue
+
+        # Backwards compatibility for already-scripted frequency/delta events.
+        frequency = item.get("frequency_hz")
+        delta = item.get("delta_y")
+        jitter = item.get("jitter", 0.0)
+        delta_jitter = item.get("delta_jitter", 0)
         if (type(frequency) not in (int, float) or not math.isfinite(frequency)
                 or not 0 < frequency <= 60):
             raise ValueError(f"Scroll-Ereignis {index}: 'frequency_hz' muss > 0 und <= 60 sein")
@@ -781,9 +822,6 @@ def configured_scroll_steps(data: dict) -> tuple[ScrollStep, ...]:
         if not math.isfinite(total_steps) or total_steps > 200000:
             raise ValueError(f"Scroll-Ereignis {index}: zu viele Schritte (> 200000)")
         count = math.ceil(total_steps)
-
-        # A local fixed seed gives repeatable "human" variation even across
-        # restarts, without perturbing the random selection of live glitches.
         rng = random.Random(0x5C7011 ^ index)
         direction = 1 if delta > 0 else -1
         for tick in range(count):
