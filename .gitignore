@@ -1,3 +1,16 @@
-.visualizer-cache
-media
-videos
+# Visualizer frame cache
+.visualizer-cache/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Editor and OS
+.vscode/
+.DS_Store
+
+# Temporary files
+*.log
+*~

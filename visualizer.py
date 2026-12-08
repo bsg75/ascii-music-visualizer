@@ -1,48 +1,38 @@
-#!/usr/bin/env python3
-"""Scroll ASCII-art screens with optional animated video/ASCII overlay.
+# SPDX-FileCopyrightText: 2026 sg75
+# SPDX-License-Identifier: MIT
 
-Designed for cool-retro-term on KDE/Wayland. All drawing stays inside the
-terminal, so its CRT effects apply equally to static art and animated panels.
-Only the Python standard library is required; FFmpeg is used for video input,
-and mpv for optional synchronized audio playback ("audio" in JSON).
+#!/usr/bin/env python3
+
+"""Interactive ASCII-art visualizer for ANSI terminals (e.g. cool-retro-term).
+
+The main content is a long UTF-8 text file. Optional panels render video as
+ASCII or block glyphs; mouse, function keys, and timed JSON events add glitches
+and scrolling. FFmpeg handles video conversion, mpv can provide an audio master
+clock, and decoded frames are cached between runs. No Python packages needed.
 
 Usage:
     python3 visualizer.py --demo
+    python3 visualizer.py --demo --config visualizer.example.json
+    python3 visualizer.py --config visualizer.json
+    python3 visualizer.py --config visualizer.json --start-at 86.28
     python3 visualizer.py screens.txt --config visualizer.json
-    python3 visualizer.py --demo --config visualizer.json
-    python3 visualizer.py screens.txt --demo-panel --panel-col 8 --panel-row 28
-    python3 visualizer.py screens.txt --video spectrum.mp4 \
-        --panel-col 8 --panel-row 28 --panel-width 24 --panel-height 9 --fps 10
-    python3 visualizer.py screens.txt --video spectrum.mp4 --video-style blocks
-    python3 visualizer.py --config visualizer.json --start-at 86
+
+The JSON config is the canonical place for panel layout, scrolling, effects,
+audio and wheel sensitivity. See README.md for the full configuration reference.
 
 Controls:
-    Mouse wheel / Up / Down / j / k  Scroll
-    Left click / drag                 Glitch word / rectangular selection
-    Right click / m                   Switch glitch effect
-    F1 / F2 / F3 / F4                  Highlight / Rotate / Splitflap / Corruption
-    F5 ... F12                         Configured full-screen / random glitches
-    Page Up / Page Down             Scroll one screen
-    Home / End / g / G              Beginning / end
-    r                               Reload the source file
-    Space                           Pause / resume animation and, if enabled,
-                                    the audio master clock
-    q                               Quit
+    Mouse wheel / Up / Down / j / k     Scroll
+    Left click / drag                   Glitch word / select rectangle
+    Right click / m                     Cycle mouse glitch effect
+    F1–F4                               Select highlight/rotate/splitflap/corruption
+    F5–F12                              Trigger configured hotkey effects
+    Page Up / Page Down                 Scroll one screen
+    Home / End / g / G                  Beginning / end
+    r                                   Reload ASCII file
+    Space                               Pause/resume clock and audio
+    q                                   Quit
 
-The program uses the *alternate screen* and its own scroll position.  It does
-not change the terminal's ordinary scrollback.  Terminal input modes and the
-cursor are restored when it exits, including after Ctrl+C.
-
-JSON glitch events support "target": "screen" for a whole-viewport effect,
-including after scrolling. Without target, x/y/w/h use document coordinates.
-JSON effects.events supports type="scroll" with only at, duration and distance:
-move an exact number of document rows with a gentle ease-in/ease-out.
-Positive distance scrolls down, negative scrolls up. The former frequency_hz /
-delta_y syntax is still accepted for existing projects.
-Use --start-at SECONDS (or JSON start_at) to rehearse a later passage.
-Earlier scripted scroll steps are replayed; manual scrolling cannot be reconstructed.
-The first terminal row shows the song position as an overlay (disable with JSON
-"clock": false). The overlay does not add a row to the ASCII canvas.
+Uses the alternate terminal screen; normal scrollback is not modified.
 """
 
 from __future__ import annotations
@@ -283,7 +273,7 @@ def write_video_cache(path: Path, frames: tuple[tuple[str, ...], ...]) -> None:
                 ).encode("utf-8"))
         os.replace(temporary, path)
     except OSError as error:
-        print(f"Hinweis: Video-Cache konnte nicht gespeichert werden: {error}", file=sys.stderr)
+        print(f"Warning: could not save video cache: {error}", file=sys.stderr)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -295,9 +285,9 @@ def decode_video(
 ) -> tuple[tuple[str, ...], ...]:
     """Decode video into terminal frames; reuse persistent frames if available."""
     if not source.is_file():
-        raise ValueError(f"Videodatei nicht gefunden: {source}")
+        raise ValueError(f"Video file not found: {source}")
     if style not in ("ascii", "blocks"):
-        raise ValueError(f"Unbekannter Video-Stil: {style}")
+        raise ValueError(f"Unknown video style: {style}")
     cache_path = (video_cache_path(cache_dir, source, width, height, fps, palette,
                                    invert, style, edge_threshold)
                   if cache_dir is not None else None)
@@ -307,8 +297,8 @@ def decode_video(
             print(f"Video-Cache: {source.name} ({fps} fps, {style})", file=sys.stderr)
             return cached
     if shutil.which("ffmpeg") is None:
-        raise ValueError("FFmpeg fehlt. Unter Arch: sudo pacman -S ffmpeg")
-    print(f"Dekodiere: {source.name} ({fps} fps, {style}) ...", file=sys.stderr, flush=True)
+        raise ValueError("FFmpeg is missing. On Arch: sudo pacman -S ffmpeg")
+    print(f"Decoding: {source.name} ({fps} fps, {style}) ...", file=sys.stderr, flush=True)
 
     # Block mode samples the upper and lower half of every terminal row.
     sample_height = height * 2 if style == "blocks" else height
@@ -322,12 +312,12 @@ def decode_video(
     completed = subprocess.run(command, capture_output=True, check=False)
     if completed.returncode:
         error = completed.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"FFmpeg konnte das Video nicht lesen: {error}")
+        raise ValueError(f"FFmpeg could not decode the video: {error}")
 
     stride = width * sample_height
     raw = completed.stdout
     if not raw or len(raw) % stride:
-        raise ValueError("FFmpeg hat keine vollstaendigen Videoframes geliefert")
+        raise ValueError("FFmpeg did not produce complete video frames")
 
     frames: list[tuple[str, ...]] = []
     if style == "ascii":
@@ -638,44 +628,44 @@ def hotkey_size_range(value: object, key: str, name: str) -> tuple[int, int]:
             and all(type(number) is int and number > 0 for number in value)
             and value[0] <= value[1]):
         return value[0], value[1]
-    raise ValueError(f"Hotkey {key}: '{name}' muss positiv oder [min, max] sein")
+    raise ValueError(f"Hotkey {key}: '{name}' must be positive or [min, max]")
 
 
 def configured_hotkeys(section: dict) -> dict[str, HotkeyAction]:
     """Merge optional per-key JSON overrides with the eight built-in actions."""
     overrides = section.get("hotkeys", {})
     if not isinstance(overrides, dict):
-        raise ValueError("'effects.hotkeys' muss ein JSON-Objekt sein")
+        raise ValueError("'effects.hotkeys' must be a JSON object")
     for key in overrides:
         if key not in FX_HOTKEY_DEFAULTS:
-            raise ValueError(f"Unbekannter Hotkey '{key}' (erlaubt: F5 bis F12)")
+            raise ValueError(f"Unknown hotkey '{key}' (allowed: F5–F12)")
     actions: dict[str, HotkeyAction] = {}
     for key, defaults in FX_HOTKEY_DEFAULTS.items():
         override = overrides.get(key, {})
         if override is None or override is False:
             continue
         if not isinstance(override, dict):
-            raise ValueError(f"Hotkey {key}: JSON-Objekt oder null erwartet")
+            raise ValueError(f"Hotkey {key}: expected a JSON object or null")
         if not isinstance(override.get("enabled", True), bool):
-            raise ValueError(f"Hotkey {key}: 'enabled' muss true oder false sein")
+            raise ValueError(f"Hotkey {key}: 'enabled' must be true or false")
         if not override.get("enabled", True):
             continue
         spec = {**defaults, **override}
         mode = spec.get("mode")
         if mode not in FX_MODES:
-            raise ValueError(f"Hotkey {key}: unbekannter Effekt '{mode}'")
+            raise ValueError(f"Hotkey {key}: unknown effect '{mode}'")
         target = spec.get("target")
         if target not in ("screen", "random", "rect"):
-            raise ValueError(f"Hotkey {key}: 'target' muss screen, random oder rect sein")
+            raise ValueError(f"Hotkey {key}: 'target' must be screen, random or rect")
         duration = spec.get("duration")
         if duration is not None and (type(duration) not in (int, float)
                                      or not math.isfinite(duration) or duration <= 0):
-            raise ValueError(f"Hotkey {key}: 'duration' muss eine positive Sekundenzahl sein")
+            raise ValueError(f"Hotkey {key}: 'duration' must be a positive number of seconds")
         count = spec.get("count", 1)
         if type(count) is not int or not 1 <= count <= 16:
-            raise ValueError(f"Hotkey {key}: 'count' muss zwischen 1 und 16 liegen")
+            raise ValueError(f"Hotkey {key}: 'count' must be between 1 and 16")
         if target != "random" and count != 1:
-            raise ValueError(f"Hotkey {key}: 'count' gilt nur fuer random")
+            raise ValueError(f"Hotkey {key}: 'count' applies only to random targets")
         width_range, height_range = (12, 36), (2, 8)
         rect = None
         if target == "random":
@@ -686,7 +676,7 @@ def configured_hotkeys(section: dict) -> dict[str, HotkeyAction]:
             for name in ("x", "y", "w", "h"):
                 value = spec.get(name)
                 if type(value) is not int or value < 1:
-                    raise ValueError(f"Hotkey {key}: '{name}' muss positiv ganzzahlig sein")
+                    raise ValueError(f"Hotkey {key}: '{name}' must be a positive integer")
                 numeric[name] = value
             rect = (numeric["x"] - 1, numeric["y"] - 1, numeric["w"], numeric["h"])
         actions[key] = HotkeyAction(mode, target, float(duration) if duration is not None else None,
@@ -697,63 +687,63 @@ def configured_hotkeys(section: dict) -> dict[str, HotkeyAction]:
 def configured_effects(data: dict) -> GlitchEngine:
     section = data.get("effects", {})
     if not isinstance(section, dict):
-        raise ValueError("'effects' muss ein JSON-Objekt sein")
+        raise ValueError("'effects' must be a JSON object")
     durations = FX_DEFAULT_DURATIONS.copy()
     overrides = section.get("durations", {})
     if not isinstance(overrides, dict):
-        raise ValueError("'effects.durations' muss ein JSON-Objekt sein")
+        raise ValueError("'effects.durations' must be a JSON object")
     for mode, value in overrides.items():
         if mode not in FX_MODES:
-            raise ValueError(f"Unbekannter Effekt in 'durations': {mode}")
+            raise ValueError(f"Unknown effect in 'durations': {mode}")
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-            raise ValueError(f"Dauer fuer '{mode}' muss eine positive Sekundenzahl sein")
+            raise ValueError(f"Duration for '{mode}' must be a positive number of seconds")
         durations[mode] = float(value)
     initial = section.get("default_mode", "splitflap")
     if initial not in FX_MODES:
-        raise ValueError(f"Unbekannter 'default_mode': {initial}")
+        raise ValueError(f"Unknown 'default_mode': {initial}")
     fps = section.get("fps", 15)
     if type(fps) is not int or fps < 1:
-        raise ValueError("'effects.fps' muss eine positive Ganzzahl sein")
+        raise ValueError("'effects.fps' must be a positive integer")
     show_mode = section.get("show_mode", True)
     if not isinstance(show_mode, bool):
-        raise ValueError("'effects.show_mode' muss true oder false sein")
+        raise ValueError("'effects.show_mode' must be true or false")
     restore_fraction = section.get("rotate_restore_fraction", 0.5)
     if (type(restore_fraction) not in (int, float) or not math.isfinite(restore_fraction)
             or not 0 <= restore_fraction <= 1):
-        raise ValueError("'effects.rotate_restore_fraction' muss zwischen 0 und 1 liegen")
+        raise ValueError("'effects.rotate_restore_fraction' must be between 0 and 1")
     fade_in_fraction = section.get("rotate_fade_in_fraction", 0.0)
     if (type(fade_in_fraction) not in (int, float) or not math.isfinite(fade_in_fraction)
             or not 0 <= fade_in_fraction <= 1):
-        raise ValueError("'effects.rotate_fade_in_fraction' muss zwischen 0 und 1 liegen")
+        raise ValueError("'effects.rotate_fade_in_fraction' must be between 0 and 1")
     raw_events = section.get("events", [])
     if not isinstance(raw_events, list):
-        raise ValueError("'effects.events' muss eine Liste sein")
+        raise ValueError("'effects.events' must be a list")
     events = []
     screen_events: list[ScreenGlitch] = []
     for index, item in enumerate(raw_events, start=1):
         if not isinstance(item, dict):
-            raise ValueError(f"Effekt-Ereignis {index} muss ein JSON-Objekt sein")
+            raise ValueError(f"Effect event {index} must be a JSON object")
         if not isinstance(item.get("enabled", True), bool):
-            raise ValueError(f"Effekt-Ereignis {index}: 'enabled' muss boolesch sein")
+            raise ValueError(f"Effect event {index}: 'enabled' must be a boolean")
         if not item.get("enabled", True):
             continue
         event_type = item.get("type", "glitch")
         if event_type not in ("glitch", "scroll"):
-            raise ValueError(f"Effekt-Ereignis {index}: unbekannter Typ '{event_type}'")
+            raise ValueError(f"Effect event {index}: unknown type '{event_type}'")
         if event_type == "scroll":
             continue
         mode = item.get("mode", initial)
         if mode not in FX_MODES:
-            raise ValueError(f"Effekt-Ereignis {index}: unbekannter Modus {mode}")
+            raise ValueError(f"Effect event {index}: unknown mode {mode}")
         target = item.get("target", "document")
         if target not in ("document", "screen"):
-            raise ValueError(f"Effekt-Ereignis {index}: 'target' muss 'document' oder 'screen' sein")
+            raise ValueError(f"Effect event {index}: 'target' must be 'document' or 'screen'")
         at = item.get("at")
         duration = item.get("duration", durations[mode])
         if type(at) not in (int, float) or not math.isfinite(at) or at < 0:
-            raise ValueError(f"Effekt-Ereignis {index}: 'at' muss eine Sekundenzahl ab 0 sein")
+            raise ValueError(f"Effect event {index}: 'at' must be a nonnegative number of seconds")
         if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
-            raise ValueError(f"Effekt-Ereignis {index}: 'duration' muss positiv sein")
+            raise ValueError(f"Effect event {index}: 'duration' must be positive")
         if target == "screen":
             # The entire visible viewport; no fixed document x/y/w/h needed.
             screen_events.append(ScreenGlitch(float(at), float(duration), mode))
@@ -762,7 +752,7 @@ def configured_effects(data: dict) -> GlitchEngine:
             for name in ("x", "y", "w", "h"):
                 value = item.get(name)
                 if type(value) is not int or value < 1:
-                    raise ValueError(f"Effekt-Ereignis {index}: '{name}' muss positiv ganzzahlig sein")
+                    raise ValueError(f"Effect event {index}: '{name}' must be a positive integer")
                 numeric[name] = value
             events.append(Glitch(numeric["x"] - 1, numeric["y"] - 1,
                                  numeric["w"], numeric["h"],
@@ -806,33 +796,33 @@ def configured_scroll_steps(data: dict) -> tuple[ScrollStep, ...]:
     """
     section = data.get("effects", {})
     if not isinstance(section, dict):
-        raise ValueError("'effects' muss ein JSON-Objekt sein")
+        raise ValueError("'effects' must be a JSON object")
     raw_events = section.get("events", [])
     if not isinstance(raw_events, list):
-        raise ValueError("'effects.events' muss eine Liste sein")
+        raise ValueError("'effects.events' must be a list")
     steps: list[ScrollStep] = []
     for index, item in enumerate(raw_events, start=1):
         if not isinstance(item, dict) or item.get("type") != "scroll":
             continue  # Glitches are parsed by configured_effects().
         if not isinstance(item.get("enabled", True), bool):
-            raise ValueError(f"Scroll-Ereignis {index}: 'enabled' muss boolesch sein")
+            raise ValueError(f"Scroll event {index}: 'enabled' must be a boolean")
         if not item.get("enabled", True):
             continue
         at = item.get("at")
         duration = item.get("duration")
         if type(at) not in (int, float) or not math.isfinite(at) or at < 0:
-            raise ValueError(f"Scroll-Ereignis {index}: 'at' muss >= 0 sein")
+            raise ValueError(f"Scroll event {index}: 'at' must be >= 0")
         if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
-            raise ValueError(f"Scroll-Ereignis {index}: 'duration' muss positiv sein")
+            raise ValueError(f"Scroll event {index}: 'duration' must be positive")
 
         if "distance" in item:
             legacy_fields = {"frequency_hz", "delta_y", "jitter", "delta_jitter"} & item.keys()
             if legacy_fields:
-                raise ValueError(f"Scroll-Ereignis {index}: 'distance' nicht mit alten "
-                                 f"Parametern kombinieren: {', '.join(sorted(legacy_fields))}")
+                raise ValueError(f"Scroll event {index}: 'distance' cannot be combined with legacy "
+                                 f"parameters: {', '.join(sorted(legacy_fields))}")
             distance = item["distance"]
             if type(distance) is not int or distance == 0:
-                raise ValueError(f"Scroll-Ereignis {index}: 'distance' muss ganzzahlig und != 0 sein")
+                raise ValueError(f"Scroll event {index}: 'distance' must be a nonzero integer")
             steps.extend(exact_scroll_steps(float(at), float(duration), distance))
             continue
 
@@ -843,17 +833,17 @@ def configured_scroll_steps(data: dict) -> tuple[ScrollStep, ...]:
         delta_jitter = item.get("delta_jitter", 0)
         if (type(frequency) not in (int, float) or not math.isfinite(frequency)
                 or not 0 < frequency <= 60):
-            raise ValueError(f"Scroll-Ereignis {index}: 'frequency_hz' muss > 0 und <= 60 sein")
+            raise ValueError(f"Scroll event {index}: 'frequency_hz' must be > 0 and <= 60")
         if type(delta) is not int or delta == 0:
-            raise ValueError(f"Scroll-Ereignis {index}: 'delta_y' muss ganzzahlig und != 0 sein")
+            raise ValueError(f"Scroll event {index}: 'delta_y' must be a nonzero integer")
         if (type(jitter) not in (int, float) or not math.isfinite(jitter)
                 or not 0 <= jitter <= 0.45):
-            raise ValueError(f"Scroll-Ereignis {index}: 'jitter' muss zwischen 0 und 0.45 liegen")
+            raise ValueError(f"Scroll event {index}: 'jitter' must be between 0 and 0.45")
         if type(delta_jitter) is not int or not 0 <= delta_jitter <= 20:
-            raise ValueError(f"Scroll-Ereignis {index}: 'delta_jitter' muss 0 bis 20 sein")
+            raise ValueError(f"Scroll event {index}: 'delta_jitter' must be between 0 and 20")
         total_steps = duration * frequency
         if not math.isfinite(total_steps) or total_steps > 200000:
-            raise ValueError(f"Scroll-Ereignis {index}: zu viele Schritte (> 200000)")
+            raise ValueError(f"Scroll event {index}: too many steps (> 200000)")
         count = math.ceil(total_steps)
         rng = random.Random(0x5C7011 ^ index)
         direction = 1 if delta > 0 else -1
@@ -872,11 +862,11 @@ def load_config(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"Konfiguration nicht lesbar: {error}") from error
+        raise ValueError(f"Could not load configuration: {error}") from error
     if not isinstance(data, dict):
-        raise ValueError("Konfiguration muss ein JSON-Objekt sein")
+        raise ValueError("Configuration must be a JSON object")
     if not isinstance(data.get("panels", []), list):
-        raise ValueError("'panels' muss eine Liste sein")
+        raise ValueError("'panels' must be a list")
     return data
 
 
@@ -884,13 +874,13 @@ def configured_video_cache(data: dict, config_path: Path) -> Path | None:
     """Optional project-local cache; all relative paths use the JSON directory."""
     section = data.get("video_cache", {})
     if not isinstance(section, dict):
-        raise ValueError("'video_cache' muss ein JSON-Objekt sein")
+        raise ValueError("'video_cache' must be a JSON object")
     enabled = section.get("enabled", True)
     if not isinstance(enabled, bool):
-        raise ValueError("'video_cache.enabled' muss true oder false sein")
+        raise ValueError("'video_cache.enabled' must be true or false")
     directory = section.get("directory")
     if directory is not None and (not isinstance(directory, str) or not directory.strip()):
-        raise ValueError("'video_cache.directory' muss ein nichtleerer Pfad sein")
+        raise ValueError("'video_cache.directory' must be a nonempty path")
     if not enabled:
         return None
     if directory is None:
@@ -911,30 +901,30 @@ def configured_audio(data: dict, config_path: Path | None) -> AudioConfig | None
     """Read optional mpv playback settings (paths relative to JSON)."""
     section = data.get("audio", {})
     if not isinstance(section, dict):
-        raise ValueError("'audio' muss ein JSON-Objekt sein")
+        raise ValueError("'audio' must be a JSON object")
     enabled = section.get("enabled", False)
     if not isinstance(enabled, bool):
-        raise ValueError("'audio.enabled' muss true oder false sein")
+        raise ValueError("'audio.enabled' must be true or false")
     if not enabled:
         return None
     filename = section.get("file")
     if not isinstance(filename, str) or not filename.strip():
-        raise ValueError("'audio.file' muss eine Audiodatei angeben")
+        raise ValueError("'audio.file' must specify an audio file")
     volume = section.get("volume", 80)
     if type(volume) is not int or not 0 <= volume <= 100:
-        raise ValueError("'audio.volume' muss zwischen 0 und 100 liegen")
+        raise ValueError("'audio.volume' must be between 0 and 100")
     countdown = section.get("countdown", 3)
     if type(countdown) is not int or not 0 <= countdown <= 30:
-        raise ValueError("'audio.countdown' muss zwischen 0 und 30 liegen")
+        raise ValueError("'audio.countdown' must be between 0 and 30")
     offset = section.get("offset_ms", 0)
     if type(offset) not in (int, float) or not math.isfinite(offset):
-        raise ValueError("'audio.offset_ms' muss eine endliche Millisekundenzahl sein")
+        raise ValueError("'audio.offset_ms' must be a finite number of milliseconds")
     source = Path(filename).expanduser()
     if not source.is_absolute():
         source = (config_path.parent if config_path is not None else Path.cwd()) / source
     source = source.resolve()
     if not source.is_file():
-        raise ValueError(f"Audiodatei nicht gefunden: {source}")
+        raise ValueError(f"Audio file not found: {source}")
     return AudioConfig(source, volume, countdown, float(offset))
 
 
@@ -947,7 +937,7 @@ class MpvAudioPlayer:
 
     def __init__(self, config: AudioConfig):
         if shutil.which("mpv") is None:
-            raise ValueError("mpv fehlt. Unter Arch: sudo pacman -S mpv")
+            raise ValueError("mpv is missing. On Arch: sudo pacman -S mpv")
         self.config = config
         self.temporary = tempfile.TemporaryDirectory(prefix="visualizer-mpv-")
         self.process: subprocess.Popen | None = None
@@ -978,7 +968,7 @@ class MpvAudioPlayer:
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 detail = self.process.stderr.read().decode("utf-8", "replace").strip()
-                raise ValueError(f"mpv konnte Audio nicht starten: {detail}")
+                raise ValueError(f"mpv could not start audio: {detail}")
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 client.connect(socket_path)
@@ -989,7 +979,7 @@ class MpvAudioPlayer:
                 self.connection = client
                 break
         if self.connection is None:
-            raise ValueError("mpv-IPC ist nicht erreichbar (Timeout)")
+            raise ValueError("mpv IPC socket is unreachable (timeout)")
 
         # Wait for the media to be opened before entering the live timeline.
         while time.monotonic() < deadline:
@@ -1002,12 +992,12 @@ class MpvAudioPlayer:
                 self.last_position = max(0.0, float(position))
                 return
             time.sleep(0.05)
-        raise ValueError("mpv hat die Audiodatei nicht rechtzeitig geladen")
+        raise ValueError("mpv did not load the audio file in time")
 
     def _request(self, command: list, timeout: float = 0.3) -> dict:
         connection = self.connection
         if connection is None:
-            raise RuntimeError("mpv-IPC nicht verbunden")
+            raise RuntimeError("mpv IPC is not connected")
         self.request_id += 1
         identifier = self.request_id
         message = json.dumps({"command": command, "request_id": identifier}) + "\n"
@@ -1028,19 +1018,19 @@ class MpvAudioPlayer:
                 break
             received = connection.recv(65536)
             if not received:
-                raise RuntimeError("mpv hat die Steuerverbindung beendet")
+                raise RuntimeError("mpv closed the control connection")
             self.inbox.extend(received)
-        raise TimeoutError("mpv hat nicht rechtzeitig auf eine Steueranfrage geantwortet")
+        raise TimeoutError("mpv did not respond to a control request in time")
 
     def seek(self, seconds: float) -> None:
         """Seek the prepared, still-paused player before the visual timeline starts."""
         if not math.isfinite(seconds) or seconds < 0:
-            raise ValueError("Audio-Startposition muss eine Sekundenzahl >= 0 sein")
+            raise ValueError("Audio start position must be a nonnegative number of seconds")
         if seconds == 0:
             return
         response = self._request(["seek", seconds, "absolute+exact"], timeout=2.0)
         if response.get("error") != "success":
-            raise RuntimeError(f"mpv konnte nicht zu {seconds:.3f}s springen: {response.get('error')}")
+            raise RuntimeError(f"mpv could not seek to {seconds:.3f}s: {response.get('error')}")
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             position_response = self._request(["get_property", "time-pos"], timeout=1.0)
@@ -1053,17 +1043,17 @@ class MpvAudioPlayer:
                 self.last_position = max(0.0, float(position))
                 return
             time.sleep(0.03)
-        raise TimeoutError(f"mpv-Seeking zu {seconds:.3f}s nicht bestaetigt")
+        raise TimeoutError(f"mpv seek to {seconds:.3f}s not confirmed")
 
     def set_paused(self, paused: bool) -> None:
         response = self._request(["set_property", "pause", paused], timeout=1.0)
         if response.get("error") != "success":
-            raise RuntimeError(f"mpv konnte Pause nicht umschalten: {response.get('error')}")
+            raise RuntimeError(f"mpv could not toggle pause: {response.get('error')}")
         self.paused = paused
 
     def position(self) -> float:
         if self.process is None or self.process.poll() is not None:
-            raise RuntimeError("mpv wurde unerwartet beendet")
+            raise RuntimeError("mpv exited unexpectedly")
         response = self._request(["get_property", "time-pos"])
         value = response.get("data")
         if response.get("error") == "success" and type(value) in (int, float):
@@ -1100,9 +1090,9 @@ def configured_panels(data: dict, config_path: Path, columns: int) -> list[Anima
     for index, spec in enumerate(data.get("panels", []), start=1):
         prefix = f"Panel {index}"
         if not isinstance(spec, dict):
-            raise ValueError(f"{prefix}: Eintrag muss ein JSON-Objekt sein")
+            raise ValueError(f"{prefix}: entry must be a JSON object")
         if not isinstance(spec.get("enabled", True), bool):
-            raise ValueError(f"{prefix}: 'enabled' muss true oder false sein")
+            raise ValueError(f"{prefix}: 'enabled' must be true or false")
         if not spec.get("enabled", True):
             continue
 
@@ -1110,34 +1100,34 @@ def configured_panels(data: dict, config_path: Path, columns: int) -> list[Anima
         for key in ("x", "y", "w", "h", "fps"):
             value = spec.get(key)
             if type(value) is not int or value < 1:
-                raise ValueError(f"{prefix}: '{key}' muss eine positive Ganzzahl sein")
+                raise ValueError(f"{prefix}: '{key}' must be a positive integer")
             dimensions[key] = value
         x, y, w, h, fps = (dimensions[key] for key in ("x", "y", "w", "h", "fps"))
         if x + w - 1 > columns:
-            raise ValueError(f"{prefix}: ragt rechts ueber {columns} Spalten hinaus")
+            raise ValueError(f"{prefix}: extends beyond {columns} columns")
 
         mode = spec.get("mode", "ascii")
         if mode not in ("ascii", "blocks"):
-            raise ValueError(f"{prefix}: 'mode' muss 'ascii' oder 'blocks' sein")
+            raise ValueError(f"{prefix}: 'mode' must be 'ascii' or 'blocks'")
         palette = spec.get("palette", DEFAULT_PALETTE if mode == "ascii" else BLOCK_PALETTE)
         if not isinstance(palette, str) or len(palette) < 2 or any(
             character_width(ch) != 1 for ch in palette
         ):
-            raise ValueError(f"{prefix}: 'palette' benoetigt mindestens zwei einspaltige Zeichen")
+            raise ValueError(f"{prefix}: 'palette' needs at least two single-cell characters")
         edge = spec.get("block_edge", 70)
         if type(edge) is not int or not 1 <= edge <= 255:
-            raise ValueError(f"{prefix}: 'block_edge' muss zwischen 1 und 255 liegen")
+            raise ValueError(f"{prefix}: 'block_edge' must be between 1 and 255")
         invert = spec.get("invert", False)
         if not isinstance(invert, bool):
-            raise ValueError(f"{prefix}: 'invert' muss true oder false sein")
+            raise ValueError(f"{prefix}: 'invert' must be true or false")
         demo = spec.get("demo", False)
         if not isinstance(demo, bool):
-            raise ValueError(f"{prefix}: 'demo' muss true oder false sein")
+            raise ValueError(f"{prefix}: 'demo' must be true or false")
         filename = spec.get("video")
         if demo and filename:
-            raise ValueError(f"{prefix}: entweder 'demo' oder 'video' verwenden")
+            raise ValueError(f"{prefix}: use either 'demo' or 'video', not both")
         if not demo and (not isinstance(filename, str) or not filename):
-            raise ValueError(f"{prefix}: 'video' fehlt")
+            raise ValueError(f"{prefix}: 'video' is missing")
 
         if demo:
             frames = synthetic_frames(w, h, fps)
@@ -1386,7 +1376,7 @@ def parse_events(buffer: bytearray) -> list[tuple[str, int | tuple[int, int]]]:
 def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None = None,
         start_at: float = 0.0, clock: bool = True) -> None:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise SystemExit("Bitte direkt in cool-retro-term ausfuehren (TTY erforderlich).")
+        raise SystemExit("Run directly in a compatible terminal (TTY required).")
 
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
@@ -1541,135 +1531,85 @@ def run(view: ScrollView, source: Path | None, audio_config: AudioConfig | None 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("file", nargs="?", type=Path, help="UTF-8 text file with screens arranged vertically")
-    parser.add_argument("--config", type=Path, help="JSON configuration for any number of video panels")
-    parser.add_argument("--demo", action="store_true", help="Use 600 generated test lines")
-    parser.add_argument("--start-at", type=float, default=None, metavar="SECONDS",
-                        help="Start at this song/visual timeline time, e.g. 86 or 86.25; "
-                             "overrides JSON start_at")
-    parser.add_argument("--columns", type=int, default=120, help="Maximum canvas width (default: 120 terminal cells)")
-    parser.add_argument("--wheel-lines", type=int, default=3, help="Lines per wheel step (default: 3)")
-    parser.add_argument("--video", type=Path, help="Video file for the animated ASCII panel (requires FFmpeg)")
-    parser.add_argument("--demo-panel", action="store_true", help="Animated test equalizer without a video file")
-    parser.add_argument("--panel-col", type=int, default=8, help="Panel left edge, 1-based column (default: 8)")
-    parser.add_argument("--panel-row", type=int, default=28, help="Panel top edge, 1-based document line (default: 28)")
-    parser.add_argument("--panel-width", type=int, default=24, help="Panel width in character cells (default: 24)")
-    parser.add_argument("--panel-height", type=int, default=9, help="Panel height in character rows (default: 9)")
-    parser.add_argument("--fps", type=int, default=10, help="ASCII animation frame rate (default: 10)")
-    parser.add_argument("--video-style", choices=("ascii", "blocks"), default="ascii",
-                        help="Video-to-text rendering: original ASCII or shaded/half blocks")
-    parser.add_argument("--palette", default=None,
-                        help="Dark-to-light character palette (default depends on --video-style)")
-    parser.add_argument("--block-edge", type=int, default=70, metavar="N",
-                        help="Brightness difference needed for ▀/▄, 1–255 (default: 70)")
-    parser.add_argument("--invert-video", action="store_true", help="Invert video brightness before ASCII conversion")
+    """Keep the CLI intentionally small; use JSON for the actual production."""
+    parser = argparse.ArgumentParser(
+        description="ASCII-art music visualizer (see README.md for JSON settings)",
+    )
+    parser.add_argument("file", nargs="?", type=Path,
+                        help="UTF-8 art file; overrides ascii_file in JSON")
+    parser.add_argument("--config", type=Path,
+                        help="JSON project configuration (paths relative to this file)")
+    parser.add_argument("--demo", action="store_true",
+                        help="Show generated screens instead of loading an ASCII file")
+    parser.add_argument("--start-at", type=float, metavar="SECONDS",
+                        help="Start at this song time, overriding JSON start_at")
+    parser.add_argument("--columns", type=int, default=120,
+                        help="Canvas width when not set in JSON (default: 120)")
     args = parser.parse_args()
 
-    config = None
-    if args.config is not None:
-        try:
-            config = load_config(args.config)
-        except ValueError as error:
-            parser.error(str(error))
-        # Config values take precedence; the positional file can override ascii_file.
-        for key in ("columns", "wheel_lines"):
-            if key in config:
-                value = config[key]
-                if type(value) is not int or value < 1:
-                    parser.error(f"'{key}' in der Konfiguration muss eine positive Ganzzahl sein")
-                setattr(args, key, value)
-        if args.file is None and not args.demo and config.get("ascii_file") is not None:
-            if not isinstance(config["ascii_file"], str) or not config["ascii_file"]:
-                parser.error("'ascii_file' muss ein nichtleerer Dateipfad sein")
-            args.file = args.config.parent / config["ascii_file"]
-        if args.video is not None or args.demo_panel:
-            parser.error("Bei --config Panels in JSON festlegen; --video/--demo-panel nicht kombinieren")
+    try:
+        config = load_config(args.config) if args.config is not None else {}
+    except ValueError as error:
+        parser.error(str(error))
 
-    start_at = args.start_at if args.start_at is not None else (
-        config.get("start_at", 0.0) if config is not None else 0.0
-    )
+    columns = config.get("columns", args.columns)
+    wheel_lines = config.get("wheel_lines", 3)
+    for key, value in (("columns", columns), ("wheel_lines", wheel_lines)):
+        if type(value) is not int or value < 1:
+            parser.error(f"'{key}' must be a positive integer")
+
+    start_at = args.start_at if args.start_at is not None else config.get("start_at", 0.0)
     if type(start_at) not in (int, float) or not math.isfinite(start_at) or start_at < 0:
-        parser.error("--start-at / 'start_at' muss eine endliche Sekundenzahl >= 0 sein")
-    start_at = float(start_at)
-    # Retain the former 'title_clock' option as an alias, but the display now
-    # lives in the terminal's first row (cool-retro-term ignores OSC titles).
-    clock = (config or {}).get("clock", (config or {}).get("title_clock", True))
+        parser.error("--start-at / 'start_at' must be a finite number >= 0")
+
+    # Old 'title_clock' remains a compatibility alias. The clock actually
+    # appears in the first terminal row, never in the window decoration.
+    clock = config.get("clock", config.get("title_clock", True))
     if not isinstance(clock, bool):
-        parser.error("'clock' muss true oder false sein")
+        parser.error("'clock' must be true or false")
 
-    if args.columns < 1 or args.wheel_lines < 1:
-        parser.error("--columns and --wheel-lines must be positive")
-    if config is None:
-        if args.panel_col < 1 or args.panel_row < 1 or args.panel_width < 1 or args.panel_height < 1 or args.fps < 1:
-            parser.error("Panel positions, dimensions and --fps must be positive")
-        if args.panel_col + args.panel_width - 1 > args.columns:
-            parser.error("The panel extends beyond the configured number of columns")
-    if not 1 <= args.block_edge <= 255:
-        parser.error("--block-edge must be between 1 and 255")
-    palette = args.palette if args.palette is not None else (
-        DEFAULT_PALETTE if args.video_style == "ascii" else BLOCK_PALETTE
-    )
-    if len(palette) < 2 or any(character_width(ch) != 1 for ch in palette):
-        parser.error("--palette needs at least two one-cell characters")
-    if args.video is not None and args.demo_panel:
-        parser.error("Use either --video or --demo-panel, not both")
-    if not args.demo and args.file is None:
-        parser.error("Pass a text file or use --demo")
+    source = args.file
+    if source is None and not args.demo and "ascii_file" in config:
+        name = config["ascii_file"]
+        if not isinstance(name, str) or not name.strip():
+            parser.error("'ascii_file' must be a non-empty path")
+        source = args.config.parent / name
+    if source is None and not args.demo:
+        parser.error("Provide an ASCII file or use --demo")
 
     try:
-        lines = demo_lines() if args.demo else load_lines(args.file)
-    except (OSError, UnicodeError) as error:
-        parser.error(str(error))
-
-    panels = []
-    if config is not None:
-        try:
-            panels = configured_panels(config, args.config, args.columns)
-        except ValueError as error:
-            parser.error(str(error))
-    else:
-        if args.demo and args.video is None:
-            args.demo_panel = True
-        if args.demo_panel or args.video is not None:
-            try:
-                frames = (synthetic_frames(args.panel_width, args.panel_height, args.fps)
-                          if args.demo_panel else decode_video(args.video, args.panel_width,
-                                                               args.panel_height, args.fps,
-                                                               palette, args.invert_video,
-                                                               args.video_style, args.block_edge,
-                                                               cache_dir=default_video_cache_dir()))
-            except ValueError as error:
-                parser.error(str(error))
-            panels.append(AnimatedPanel(args.panel_col - 1, args.panel_row - 1,
-                                        args.panel_width, args.panel_height, args.fps, frames))
-
-    try:
-        effects = configured_effects(config or {})
-        scroll_steps = configured_scroll_steps(config or {})
-    except ValueError as error:
-        parser.error(str(error))
-
-    try:
-        audio_config = configured_audio(config or {}, args.config)
-    except ValueError as error:
+        lines = demo_lines() if args.demo else load_lines(source)
+        if args.config is not None:
+            panels = configured_panels(config, args.config, columns)
+        elif args.demo:
+            # Keep the no-config demo self-contained (no media files needed).
+            width = min(24, columns)
+            col = min(8, columns - width + 1)
+            panels = [AnimatedPanel(col - 1, 27, width, 9, 10,
+                                    synthetic_frames(width, 9, 10))]
+        else:
+            panels = []
+        effects = configured_effects(config)
+        scroll_steps = configured_scroll_steps(config)
+        audio_config = configured_audio(config, args.config)
+    except (OSError, UnicodeError, ValueError) as error:
         parser.error(str(error))
 
     widest = max(map(display_width, lines), default=0)
     terminal_width = os.get_terminal_size(sys.stdout.fileno()).columns if sys.stdout.isatty() else 0
-    if terminal_width and widest > min(args.columns, terminal_width):
+    if terminal_width and widest > min(columns, terminal_width):
         print(
-            f"Hinweis: Breite der Datei {widest} Spalten, angezeigt werden nur "
-            f"{min(args.columns, terminal_width)}. Fenster/Schrift ggf. anpassen.",
+            f"Note: source spans {widest} cells; only "
+            f"{min(columns, terminal_width)} will be shown. Adjust the terminal.",
             file=sys.stderr,
         )
     try:
-        run(ScrollView(lines, args.columns, args.wheel_lines, panels, effects, scroll_steps),
-            None if args.demo else args.file, audio_config, start_at, clock)
+        run(ScrollView(lines, columns, wheel_lines, panels, effects, scroll_steps),
+            None if args.demo else source, audio_config, float(start_at), clock)
     except KeyboardInterrupt:
         pass
     except (ValueError, RuntimeError, TimeoutError, OSError) as error:
-        parser.exit(1, f"Visualizer/Audioplayer: {error}\n")
+        parser.exit(1, f"Visualizer/audio: {error}\n")
 
 
 if __name__ == "__main__":

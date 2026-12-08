@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 sg75
+# SPDX-License-Identifier: CC0-1.0
+
+# Licensing metadata for the ASCII Music Visualizer repository.
+# Paths are relative to the repository root and use its current layout.
+version = 1
+
+# Software source and future Python regression tests.
+[[annotations]]
+path = [
+  "visualizer.py",
+  "tests/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 sg75"
+SPDX-License-Identifier = "MIT"
+
+# Documentation, configuration, original ASCII screens and short source clips.
+# The dedication applies only to original material for which sg75 holds rights.
+# The FFT source video contains an LSP Spectrum Analyzer screen capture;
+# third-party rights in that interface are NOT waived by this annotation.
+[[annotations]]
+path = [
+  "REUSE.toml",
+  "README.md",
+  "CREDITS.md",
+  "visualizer.example.json",
+  ".gitignore",
+  ".gitattributes",
+  "examples/sg75 - Resonant Drops/*.json",
+  "examples/sg75 - Resonant Drops/*.txt",
+  "examples/sg75 - Resonant Drops/media/*.mp4",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 sg75"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Original song recordings. Finished edits are distributed as release assets
+# under the same license, but are not stored in the repository itself.
+[[annotations]]
+path = [
+  "examples/sg75 - Resonant Drops/media/*.flac",
+  "examples/sg75 - Resonant Drops/media/*.mp3",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 sg75"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
