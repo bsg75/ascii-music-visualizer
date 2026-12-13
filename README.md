@@ -4,6 +4,12 @@ A scrollable, interactive **terminal-based music visualizer**. Compose your scre
 
 Designed for making screen recordings with OBS and editing takes in Kdenlive. Developed and tested on Linux with KDE Plasma/Wayland and cool-retro-term. Other ANSI-compatible terminal emulators may work; mouse and function-key behavior varies by terminal.
 
+Showcase video are here:
+[sg75 - Resonsant Drops](https://youtu.be/EDQq5Q1_lCM)
+[sg75 - Resonsant Drops - Teaser](https://youtube.com/shorts/6fpr6Nj_5zQ)
+
+The examples in this repo were used to produce these two videos.
+
 ## Requirements
 
 - **Python 3.10+** (standard library only; no `pip install` required)
